@@ -211,9 +211,9 @@ X-Codespaces-Credentials: <codespacesCredentialRef>
 
 ## Implementation Checklist
 
-- [ ] Register `list` in `ACTIONS` in [src/routes/codespaces-rpc.js](file:///config/workspace/play-with-docker/src/routes/codespaces-rpc.js) and share credential extraction between `ensure` and `list`.
-- [ ] Implement `CodespacesProvider.listCodespaces(options)` in [src/services/providers/codespaces-provider.js](file:///config/workspace/play-with-docker/src/services/providers/codespaces-provider.js) with strict DB credential lookup (`loadCredentialByRef`), live GitHub fetch, normalized response mapping, and token redaction.
-- [ ] Keep `POST /api/v1/rpc/ensure`, `POST /api/v1/sessions`, and `BaseProvider` unchanged.
-- [ ] Add route and provider tests in [tests/codespaces-rpc-route.test.js](file:///config/workspace/play-with-docker/tests/codespaces-rpc-route.test.js) and [tests/codespaces-rpc-provider.test.js](file:///config/workspace/play-with-docker/tests/codespaces-rpc-provider.test.js), updating `supportedActions` expectations to `['ensure', 'list']`.
-- [ ] Organize/document the `POST {{baseUrl}}/rpc/list` request in [tests/http/LAB-014-codespaces-rpc.http](file:///config/workspace/play-with-docker/tests/http/LAB-014-codespaces-rpc.http) (or a dedicated LAB-015 `.http` file).
-- [ ] Update [ai/project-overview.md](file:///config/workspace/play-with-docker/ai/project-overview.md) and [README.md](file:///config/workspace/play-with-docker/README.md) with the `list` RPC action.
+- [x] Register `list` in `ACTIONS` in [src/routes/codespaces-rpc.js](file:///config/workspace/play-with-docker/src/routes/codespaces-rpc.js) and share credential extraction between `ensure` and `list`.
+- [x] Implement `CodespacesProvider.listCodespaces(options)` in [src/services/providers/codespaces-provider.js](file:///config/workspace/play-with-docker/src/services/providers/codespaces-provider.js) with strict DB credential lookup (`loadCredentialByRef`), live GitHub fetch, normalized response mapping, and token redaction.
+- [x] Keep `POST /api/v1/rpc/ensure`, `POST /api/v1/sessions`, and `BaseProvider` unchanged.
+- [x] Add route and provider tests in [tests/codespaces-rpc-route.test.js](file:///config/workspace/play-with-docker/tests/codespaces-rpc-route.test.js) and [tests/codespaces-rpc-provider.test.js](file:///config/workspace/play-with-docker/tests/codespaces-rpc-provider.test.js), updating `supportedActions` expectations to `['ensure', 'list']`.
+- [x] Organize/document the `POST {{baseUrl}}/rpc/list` request in [tests/http/LAB-014-codespaces-rpc.http](file:///config/workspace/play-with-docker/tests/http/LAB-014-codespaces-rpc.http) (or a dedicated LAB-015 `.http` file).
+- [x] Update [ai/project-overview.md](file:///config/workspace/play-with-docker/ai/project-overview.md) and [README.md](file:///config/workspace/play-with-docker/README.md) with the `list` RPC action.

@@ -193,6 +193,16 @@ POST /api/v1/rpc/:action
 
 Supported actions:
 - `ensure`: Checks GitHub via `gh` CLI whether a Codespace already exists for the account. If none exists, creates one using `CODESPACES_DEFAULT_REPOSITORY` (`vm-manager235-1/test`).
+- `list`: Lists live Codespaces for one DB-registered Codespaces credential without creating, starting, stopping, deleting, or persisting any session.
+
+List example:
+```bash
+curl -X POST http://localhost:3000/api/v1/rpc/list \
+  -H "Content-Type: application/json" \
+  -H "x-server-token: $SERVER_TOKEN" \
+  -H "x-codespaces-credentials: etecnologysys1alwaysdata" \
+  -d '{"provider":"codespaces"}'
+```
 
 Example:
 ```bash

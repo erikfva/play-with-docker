@@ -276,7 +276,8 @@ Implemented in `src/services/providers/codespaces-provider.js` + `src/services/p
 ### Dedicated RPC Endpoint (`POST /api/v1/rpc/:action`)
 Implemented in `src/routes/codespaces-rpc.js` and `CodespacesProvider.ensureCodespace()`.
 - **Purpose**: Dedicated action-routed endpoint separate from `POST /api/v1/sessions` (which remains dedicated to adopting/starting existing Codespaces and provisioning Docker/PaaS containers).
-- **Supported action**: `ensure` (`POST /api/v1/rpc/ensure`).
+- **Supported actions**: `ensure` (`POST /api/v1/rpc/ensure`) and `list` (`POST /api/v1/rpc/list`).
+- `list` (`POST /api/v1/rpc/list`) queries the live GitHub account for one DB-registered Codespaces credential and returns a normalized, read-only `codespaces` array. It never mutates a Codespace or `sessions` row.
 - **Request body**: Requires `provider: "codespaces"`; currently supported provider is Codespaces.
 - **Flow**:
   1. Loads token strictly from the `vps` database table via `loadCredentialByRef('codespaces', credentialRef)`.

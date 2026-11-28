@@ -120,7 +120,7 @@ test('POST /api/v1/rpc/:action rejects unsupported action with 400', async () =>
 
   assert.strictEqual(res.status, 400);
   assert.strictEqual(res.body.code, 'CODESPACES_UNSUPPORTED_ACTION');
-  assert.deepStrictEqual(res.body.details.supportedActions, ['ensure']);
+  assert.deepStrictEqual(res.body.details.supportedActions, ['ensure', 'list']);
 });
 
 test('POST /api/v1/rpc/:action rejects inherited Object prototype properties with 400', async () => {
@@ -132,7 +132,7 @@ test('POST /api/v1/rpc/:action rejects inherited Object prototype properties wit
     assert.strictEqual(res.status, 400);
     assert.strictEqual(res.body.code, 'CODESPACES_UNSUPPORTED_ACTION');
     assert.strictEqual(res.body.details.action, action);
-    assert.deepStrictEqual(res.body.details.supportedActions, ['ensure']);
+    assert.deepStrictEqual(res.body.details.supportedActions, ['ensure', 'list']);
   }
 });
 
@@ -213,4 +213,77 @@ test('POST /api/v1/rpc/ensure succeeds with 201 when new codespace is created', 
   assert.strictEqual(res.body.credentialRef, 'etecnologysys1alwaysdata');
   assert.strictEqual(res.body.created, true);
   assert.strictEqual(res.body.providerSessionId, 'new-vm-456');
+});
+
+test('POST /api/v1/rpc/list is protected by requireServerToken', async () => {
+  const originalToken = process.env.SERVER_TOKEN;
+  process.env.SERVER_TOKEN = 'secret-test-server-token';
+  try {
+    const app = createTestApp({ listCodespaces: async () => ({ count: 0, codespaces: [] }) }, true);
+
+    const resNoAuth = await requestApp(app, 'POST', '/api/v1/rpc/list', {
+      body: { provider: 'codespaces', credentialRef: 'ref1' }
+    });
+    assert.strictEqual(resNoAuth.status, 401);
+
+    const resBadAuth = await requestApp(app, 'POST', '/api/v1/rpc/list', {
+      headers: { 'x-server-token': 'wrong-token' },
+      body: { provider: 'codespaces', credentialRef: 'ref1' }
+    });
+    assert.strictEqual(resBadAuth.status, 401);
+  } finally {
+    process.env.SERVER_TOKEN = originalToken;
+  }
+});
+
+test('POST /api/v1/rpc/list validates provider and credentialRef', async () => {
+  const app = createTestApp({ listCodespaces: async () => ({ count: 0, codespaces: [] }) });
+
+  const providerRes = await requestApp(app, 'POST', '/api/v1/rpc/list', {
+    body: { credentialRef: 'ref1' }
+  });
+  assert.strictEqual(providerRes.status, 400);
+  assert.strictEqual(providerRes.body.code, 'CODESPACES_INVALID_PROVIDER');
+
+  const credentialRes = await requestApp(app, 'POST', '/api/v1/rpc/list', {
+    body: { provider: 'codespaces', credentialRef: '   ' }
+  });
+  assert.strictEqual(credentialRes.status, 401);
+  assert.strictEqual(credentialRes.body.code, 'CODESPACES_NO_CREDENTIAL');
+});
+
+test('POST /api/v1/rpc/list returns 200 with live normalized list', async () => {
+  let receivedOptions = null;
+  const mockProvider = {
+    listCodespaces: async (opts) => {
+      receivedOptions = opts;
+      return {
+        count: 1,
+        codespaces: [{
+          name: 'test-vm',
+          displayName: 'Test VM',
+          state: 'Available',
+          status: 'RUNNING',
+          machine: 'basicLinux32gb',
+          location: 'WestUs2',
+          webIdeUrl: 'https://test-vm.github.dev',
+          sshCommand: 'gh codespace ssh -c test-vm'
+        }]
+      };
+    }
+  };
+
+  const app = createTestApp(mockProvider);
+  const res = await requestApp(app, 'POST', '/api/v1/rpc/list', {
+    headers: { 'x-codespaces-credentials': '  ref1  ' },
+    body: { provider: 'codespaces' }
+  });
+
+  assert.strictEqual(res.status, 200);
+  assert.strictEqual(res.body.action, 'list');
+  assert.strictEqual(res.body.provider, 'codespaces');
+  assert.strictEqual(res.body.credentialRef, 'ref1');
+  assert.strictEqual(res.body.count, 1);
+  assert.strictEqual(res.body.codespaces[0].name, 'test-vm');
+  assert.strictEqual(receivedOptions.credentialRef, 'ref1');
 });

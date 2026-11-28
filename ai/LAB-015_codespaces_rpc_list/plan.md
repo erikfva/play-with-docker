@@ -1,6 +1,6 @@
 # LAB-015 Implementation Plan: Codespaces RPC `list` Action
 
-**Status: Ready for Implementation**  
+**Status: Complete** (2026-11-28)  
 **Related**: [LAB-015 Spec](file:///config/workspace/play-with-docker/ai/LAB-015_codespaces_rpc_list/spec.md), [LAB-014 Spec](file:///config/workspace/play-with-docker/ai/LAB-014_codespaces_rpc/spec.md)
 
 ## Goal

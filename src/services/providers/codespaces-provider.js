@@ -110,6 +110,19 @@ function sleep(ms) {
 
 function redactTokensFromMessage(msg) { return String(msg || '').replace(/\b[A-Za-z0-9_\-]{20,}\b/g, '[REDACTED]'); }
 
+function formatCodespaceMetadata(space) {
+  return {
+    name: space.name,
+    displayName: space.display_name || space.name,
+    state: space.state || null,
+    status: mapState(space.state),
+    machine: space.machine?.name || null,
+    location: space.location || null,
+    webIdeUrl: space.web_url || null,
+    sshCommand: `gh codespace ssh -c ${space.name}`
+  };
+}
+
 const ensureLocks = new Map();
 
 async function withCredentialLock(key, fn) {
@@ -984,6 +997,38 @@ class CodespacesProvider extends BaseProvider {
    * Checks GitHub via `gh` CLI. If one exists, returns it (created: false).
    * If none exists, creates it via `gh codespace create` (created: true).
    */
+  async listCodespaces(options = {}) {
+    const credentialRef = options.credentialRef;
+    if (!credentialRef || typeof credentialRef !== 'string' || !credentialRef.trim()) {
+      throw new ProviderError('Codespaces credential reference is required', {
+        code: 'CODESPACES_NO_CREDENTIAL',
+        statusCode: 401
+      });
+    }
+
+    try {
+      const { token } = await loadCredentialByRef('codespaces', credentialRef.trim());
+      const spaces = await githubClient.listCodespaces(token);
+      const items = Array.isArray(spaces) ? spaces : [];
+      return {
+        count: items.length,
+        codespaces: items.map(formatCodespaceMetadata)
+      };
+    } catch (error) {
+      if (error instanceof ProviderError) {
+        throw new ProviderError(redactTokensFromMessage(error.message), {
+          code: error.code,
+          statusCode: error.statusCode,
+          details: error.details
+        });
+      }
+      throw this.translateError(
+        new Error(redactTokensFromMessage(error.message)),
+        'list'
+      );
+    }
+  }
+
   async ensureCodespace(options = {}) {
     const { credentialRef } = options;
     if (!credentialRef || typeof credentialRef !== 'string' || !credentialRef.trim()) {
@@ -1103,16 +1148,7 @@ class CodespacesProvider extends BaseProvider {
           return {
             created: false,
             providerSessionId: verified.name,
-            codespace: {
-              name: verified.name,
-              displayName: verified.display_name || verified.name,
-              state: verified.state,
-              status: mapState(verified.state),
-              machine: verified.machine?.name || null,
-              location: verified.location || null,
-              webIdeUrl: verified.web_url || null,
-              sshCommand: `gh codespace ssh -c ${verified.name}`
-            }
+            codespace: formatCodespaceMetadata(verified)
           };
         }
 
@@ -1184,16 +1220,7 @@ class CodespacesProvider extends BaseProvider {
         return {
           created: true,
           providerSessionId: verified.name,
-          codespace: {
-            name: verified.name,
-            displayName: verified.display_name || verified.name,
-            state: verified.state,
-            status: mapState(verified.state),
-            machine: verified.machine?.name || null,
-            location: verified.location || null,
-            webIdeUrl: verified.web_url || null,
-            sshCommand: `gh codespace ssh -c ${verified.name}`
-          }
+          codespace: formatCodespaceMetadata(verified)
         };
       }
     );
