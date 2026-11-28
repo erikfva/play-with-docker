@@ -6,21 +6,30 @@ const { mapErrorToHttp } = require('../utils/http-helpers');
 const router = express.Router();
 
 function getCodespacesCredentialRef(req) {
-  return req.headers['x-codespaces-credentials'] || req.body?.credentialRef || null;
+  const headerRef = req.headers['x-codespaces-credentials'];
+  return typeof headerRef === 'string' && headerRef.trim()
+    ? headerRef.trim()
+    : typeof req.body?.credentialRef === 'string' && req.body.credentialRef.trim()
+      ? req.body.credentialRef.trim()
+      : null;
+}
+
+function requireCodespacesCredentialRef(req) {
+  const credentialRef = getCodespacesCredentialRef(req);
+  if (!credentialRef) {
+    throw new ProviderError(
+      'Codespaces credential reference is required in x-codespaces-credentials header or credentialRef in body',
+      { code: 'CODESPACES_NO_CREDENTIAL', statusCode: 401 }
+    );
+  }
+  return credentialRef;
 }
 
 const ACTIONS = new Map([
   [
     'ensure',
     async (provider, req) => {
-      const credentialRef = getCodespacesCredentialRef(req);
-      if (!credentialRef) {
-        throw new ProviderError(
-          'Codespaces credential reference is required in x-codespaces-credentials header or credentialRef in body',
-          { code: 'CODESPACES_NO_CREDENTIAL', statusCode: 401 }
-        );
-      }
-
+      const credentialRef = requireCodespacesCredentialRef(req);
       const payload = {
         ...(req.body || {}),
         credentialRef
@@ -31,6 +40,26 @@ const ACTIONS = new Map([
         statusCode: result.created ? 201 : 200,
         data: {
           action: 'ensure',
+          provider: 'codespaces',
+          credentialRef,
+          ...result
+        }
+      };
+    }
+  ],
+  [
+    'list',
+    async (provider, req) => {
+      const credentialRef = requireCodespacesCredentialRef(req);
+      const payload = {
+        ...(req.body || {}),
+        credentialRef
+      };
+      const result = await provider.listCodespaces(payload);
+      return {
+        statusCode: 200,
+        data: {
+          action: 'list',
           provider: 'codespaces',
           credentialRef,
           ...result

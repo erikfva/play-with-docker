@@ -19,14 +19,17 @@ function loadProviderWithMocks({
   cliCreateError = null,
   getCodespaceResult = null,
   getCodespaceError = null,
-  deleteCodespaceError = null
+  deleteCodespaceError = null,
+  listCodespacesResult = null,
+  listCodespacesError = null
 } = {}) {
   const calls = {
     cliList: [],
     cliCreate: [],
     getCodespace: [],
     deleteCodespace: [],
-    invalidateCache: []
+    invalidateCache: [],
+    listCodespaces: []
   };
 
   const dbPath = require.resolve('../src/db/db');
@@ -106,7 +109,11 @@ function loadProviderWithMocks({
       return {};
     },
     invalidateCodespace: () => {},
-    listCodespaces: async () => [],
+    listCodespaces: async (token) => {
+      calls.listCodespaces.push({ token });
+      if (listCodespacesError) throw listCodespacesError;
+      return listCodespacesResult === null ? [] : listCodespacesResult;
+    },
     validateToken: async () => ({ login: 'testuser' })
   });
 
@@ -460,6 +467,95 @@ test('ensureCodespace redacts tokens from confirmation failure warning log', asy
     }
   } finally {
     console.warn = originalWarn;
+  }
+});
+
+test('listCodespaces rejects missing credentialRef', async () => {
+  const { provider } = loadProviderWithMocks();
+  await assert.rejects(
+    () => provider.listCodespaces({ credentialRef: '   ' }),
+    (err) => {
+      assert.strictEqual(err.code, 'CODESPACES_NO_CREDENTIAL');
+      assert.strictEqual(err.statusCode, 401);
+      return true;
+    }
+  );
+});
+
+test('listCodespaces returns empty array for an account with no Codespaces', async () => {
+  const { provider, calls } = loadProviderWithMocks({ listCodespacesResult: [] });
+  const result = await provider.listCodespaces({ credentialRef: '  ref1  ' });
+
+  assert.deepStrictEqual(result, { count: 0, codespaces: [] });
+  assert.strictEqual(calls.listCodespaces.length, 1);
+  assert.strictEqual(calls.listCodespaces[0].token, 'ghp_secretToken12345678901234567890');
+});
+
+test('listCodespaces returns exact normalized 8-field payload', async () => {
+  const { provider } = loadProviderWithMocks({
+    listCodespacesResult: [{
+      name: 'test-vm',
+      display_name: 'Test VM',
+      state: 'Available',
+      machine: { name: 'basicLinux32gb' },
+      location: 'WestUs2',
+      web_url: 'https://test-vm.github.dev',
+      repository: { full_name: 'owner/repo' },
+      last_used_at: '2026-11-28T00:00:00Z'
+    }]
+  });
+
+  const result = await provider.listCodespaces({ credentialRef: 'ref1' });
+  assert.deepStrictEqual(result, {
+    count: 1,
+    codespaces: [{
+      name: 'test-vm',
+      displayName: 'Test VM',
+      state: 'Available',
+      status: 'RUNNING',
+      machine: 'basicLinux32gb',
+      location: 'WestUs2',
+      webIdeUrl: 'https://test-vm.github.dev',
+      sshCommand: 'gh codespace ssh -c test-vm'
+    }]
+  });
+});
+
+test('listCodespaces propagates VPS_NOT_FOUND', async () => {
+  const { ProviderError } = require('../src/services/errors/provider-errors');
+  const { provider } = loadProviderWithMocks({
+    dbError: new ProviderError('VPS not found: codespaces/nonexistent', {
+      code: 'VPS_NOT_FOUND',
+      statusCode: 404
+    })
+  });
+
+  await assert.rejects(
+    () => provider.listCodespaces({ credentialRef: 'nonexistent' }),
+    (err) => {
+      assert.strictEqual(err.code, 'VPS_NOT_FOUND');
+      assert.strictEqual(err.statusCode, 404);
+      return true;
+    }
+  );
+});
+
+test('listCodespaces propagates GitHub auth and rate-limit errors', async () => {
+  const { ProviderError } = require('../src/services/errors/provider-errors');
+  for (const error of [
+    new ProviderError('GitHub token is invalid or expired', { code: 'CODESPACES_TOKEN_INVALID', statusCode: 401 }),
+    new ProviderError('GitHub account is suspended', { code: 'CODESPACES_ACCOUNT_SUSPENDED', statusCode: 403 }),
+    new ProviderError('GitHub API rate limit exceeded', { code: 'CODESPACES_RATE_LIMIT_EXCEEDED', statusCode: 429 })
+  ]) {
+    const { provider } = loadProviderWithMocks({ listCodespacesError: error });
+    await assert.rejects(
+      () => provider.listCodespaces({ credentialRef: 'ref1' }),
+      (err) => {
+        assert.strictEqual(err.code, error.code);
+        assert.strictEqual(err.statusCode, error.statusCode);
+        return true;
+      }
+    );
   }
 });
 
