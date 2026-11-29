@@ -66,6 +66,25 @@ const ACTIONS = new Map([
         }
       };
     }
+  ],
+  [
+    'delete',
+    async (provider, req) => {
+      const credentialRef = getCodespacesCredentialRef(req);
+      const payload = {
+        ...(req.body || {}),
+        credentialRef
+      };
+      const result = await provider.deleteCodespaces(payload);
+      return {
+        statusCode: 200,
+        data: {
+          action: 'delete',
+          provider: 'codespaces',
+          ...result
+        }
+      };
+    }
   ]
 ]);
 

@@ -120,7 +120,7 @@ test('POST /api/v1/rpc/:action rejects unsupported action with 400', async () =>
 
   assert.strictEqual(res.status, 400);
   assert.strictEqual(res.body.code, 'CODESPACES_UNSUPPORTED_ACTION');
-  assert.deepStrictEqual(res.body.details.supportedActions, ['ensure', 'list']);
+  assert.deepStrictEqual(res.body.details.supportedActions, ['ensure', 'list', 'delete']);
 });
 
 test('POST /api/v1/rpc/:action rejects inherited Object prototype properties with 400', async () => {
@@ -132,7 +132,7 @@ test('POST /api/v1/rpc/:action rejects inherited Object prototype properties wit
     assert.strictEqual(res.status, 400);
     assert.strictEqual(res.body.code, 'CODESPACES_UNSUPPORTED_ACTION');
     assert.strictEqual(res.body.details.action, action);
-    assert.deepStrictEqual(res.body.details.supportedActions, ['ensure', 'list']);
+    assert.deepStrictEqual(res.body.details.supportedActions, ['ensure', 'list', 'delete']);
   }
 });
 
@@ -286,4 +286,56 @@ test('POST /api/v1/rpc/list returns 200 with live normalized list', async () => 
   assert.strictEqual(res.body.count, 1);
   assert.strictEqual(res.body.codespaces[0].name, 'test-vm');
   assert.strictEqual(receivedOptions.credentialRef, 'ref1');
+});
+
+test('POST /api/v1/rpc/delete is protected by requireServerToken', async () => {
+  const originalToken = process.env.SERVER_TOKEN;
+  process.env.SERVER_TOKEN = 'secret-test-server-token';
+  try {
+    const app = createTestApp({ deleteCodespaces: async () => ({}) }, true);
+    const res = await requestApp(app, 'POST', '/api/v1/rpc/delete', {
+      body: { provider: 'codespaces', target: 'first' }
+    });
+    assert.strictEqual(res.status, 401);
+  } finally {
+    process.env.SERVER_TOKEN = originalToken;
+  }
+});
+
+test('POST /api/v1/rpc/delete validates provider and forwards credentials and target', async () => {
+  let receivedOptions = null;
+  const app = createTestApp({
+    deleteCodespaces: async (opts) => {
+      receivedOptions = opts;
+      return {
+        credentialRef: opts.credentialRef,
+        target: opts.target,
+        deleted: true,
+        warnings: [],
+        codespace: { name: 'test-vm' }
+      };
+    }
+  });
+
+  const providerRes = await requestApp(app, 'POST', '/api/v1/rpc/delete', {
+    body: { credentialRef: 'ref1', target: 'test-vm' }
+  });
+  assert.strictEqual(providerRes.status, 400);
+  assert.strictEqual(providerRes.body.code, 'CODESPACES_INVALID_PROVIDER');
+
+  const headerRes = await requestApp(app, 'POST', '/api/v1/rpc/delete', {
+    headers: { 'x-codespaces-credentials': ' ref-header ' },
+    body: { provider: 'codespaces', credentialRef: 'ref-body', target: 'test-vm' }
+  });
+  assert.strictEqual(headerRes.status, 200);
+  assert.strictEqual(receivedOptions.credentialRef, 'ref-header');
+  assert.strictEqual(receivedOptions.target, 'test-vm');
+  assert.strictEqual(headerRes.body.action, 'delete');
+
+  const allRes = await requestApp(app, 'POST', '/api/v1/rpc/delete', {
+    body: { provider: 'codespaces', target: 'all' }
+  });
+  assert.strictEqual(allRes.status, 200);
+  assert.strictEqual(receivedOptions.credentialRef, null);
+  assert.strictEqual(receivedOptions.target, 'all');
 });

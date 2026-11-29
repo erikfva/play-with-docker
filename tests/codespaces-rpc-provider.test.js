@@ -559,3 +559,139 @@ test('listCodespaces propagates GitHub auth and rate-limit errors', async () => 
   }
 });
 
+test('deleteCodespaces validates targets and credentialRef', async () => {
+  const { provider } = loadProviderWithMocks();
+  for (const target of [undefined, null, '', '  ', 'bad target', 'a'.repeat(129)]) {
+    await assert.rejects(
+      () => provider.deleteCodespaces({ credentialRef: 'ref1', target }),
+      (err) => {
+        assert.strictEqual(err.code, 'CODESPACES_INVALID_TARGET');
+        assert.strictEqual(err.statusCode, 400);
+        return true;
+      }
+    );
+  }
+
+  const tokenLikeTarget = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789 invalid';
+  await assert.rejects(
+    () => provider.deleteCodespaces({ credentialRef: 'ref1', target: tokenLikeTarget }),
+    (err) => {
+      assert.strictEqual(err.code, 'CODESPACES_INVALID_TARGET');
+      assert.strictEqual(err.details, undefined);
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    () => provider.deleteCodespaces({ credentialRef: '  ', target: 'first' }),
+    (err) => {
+      assert.strictEqual(err.code, 'CODESPACES_NO_CREDENTIAL');
+      assert.strictEqual(err.statusCode, 401);
+      return true;
+    }
+  );
+});
+
+test('deleteCodespaces named target deletes stopped Codespace and reconciles cache', async () => {
+  const { provider, calls } = loadProviderWithMocks({
+    getCodespaceResult: {
+      name: 'stopped-vm',
+      display_name: 'Stopped VM',
+      state: 'Shutdown',
+      machine: { name: 'basicLinux32gb' },
+      location: 'WestUs2',
+      web_url: 'https://stopped-vm.github.dev'
+    }
+  });
+
+  const result = await provider.deleteCodespaces({
+    credentialRef: 'ref1',
+    target: 'stopped-vm'
+  });
+
+  assert.strictEqual(result.deleted, true);
+  assert.strictEqual(result.target, 'stopped-vm');
+  assert.strictEqual(result.codespace.status, 'STOPPED');
+  assert.strictEqual(calls.getCodespace.length, 1);
+  assert.strictEqual(calls.getCodespace[0].name, 'stopped-vm');
+  assert.deepStrictEqual(calls.getCodespace[0].opts, { nocache: true });
+  assert.strictEqual(calls.deleteCodespace.length, 1);
+  assert.strictEqual(calls.invalidateCache.length, 1);
+});
+
+test('deleteCodespaces named target rejects active Codespace', async () => {
+  const { provider, calls } = loadProviderWithMocks({
+    getCodespaceResult: {
+      name: 'active-vm',
+      state: 'Available'
+    }
+  });
+
+  await assert.rejects(
+    () => provider.deleteCodespaces({ credentialRef: 'ref1', target: 'active-vm' }),
+    (err) => {
+      assert.strictEqual(err.code, 'CODESPACES_NOT_INACTIVE');
+      assert.strictEqual(err.statusCode, 409);
+      assert.strictEqual(err.details.reason, 'CODESPACE_ACTIVE');
+      return true;
+    }
+  );
+  assert.strictEqual(calls.deleteCodespace.length, 0);
+});
+
+test('deleteCodespaces redacts credential content from error details', async () => {
+  const { ProviderError } = require('../src/services/errors/provider-errors');
+  const secret = 'credential-secret-value';
+  const { provider } = loadProviderWithMocks({
+    getCodespaceError: new ProviderError('Upstream error', {
+      code: 'UPSTREAM_ERROR',
+      statusCode: 500,
+      details: {
+        credentialContent: secret,
+        credentialcontent: secret
+      }
+    })
+  });
+
+  await assert.rejects(
+    () => provider.deleteCodespaces({ credentialRef: 'ref1', target: 'test-vm' }),
+    (err) => {
+      assert.deepStrictEqual(err.details, {
+        credentialContent: '[REDACTED]',
+        credentialcontent: '[REDACTED]'
+      });
+      return true;
+    }
+  );
+});
+
+test('deleteCodespaces first inspects only first item', async () => {
+  const { provider, calls } = loadProviderWithMocks({
+    listCodespacesResult: [{
+      name: 'first-active-vm',
+      state: 'Available'
+    }, {
+      name: 'second-stopped-vm',
+      state: 'Shutdown'
+    }]
+  });
+
+  await assert.rejects(
+    () => provider.deleteCodespaces({ credentialRef: 'ref1', target: 'first' }),
+    (err) => {
+      assert.strictEqual(err.code, 'CODESPACES_NOT_INACTIVE');
+      assert.strictEqual(err.details.name, 'first-active-vm');
+      return true;
+    }
+  );
+  assert.strictEqual(calls.deleteCodespace.length, 0);
+});
+
+test('deleteCodespaces all returns zeroed summary for empty VPS table', async () => {
+  const { provider } = loadProviderWithMocks();
+  const result = await provider.deleteCodespaces({ target: 'all' });
+  assert.strictEqual(result.target, 'all');
+  assert.strictEqual(result.summary.vpsProcessed, 0);
+  assert.deepStrictEqual(result.results, []);
+});
+

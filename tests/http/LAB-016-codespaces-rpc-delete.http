@@ -1,0 +1,31 @@
+### Delete a named inactive Codespace
+POST {{baseUrl}}/rpc/delete
+Content-Type: application/json
+X-Server-Token: {{serverToken}}
+X-Codespaces-Credentials: {{codespacesCredentialRef}}
+
+{
+  "provider": "codespaces",
+  "target": "my-codespace-name"
+}
+
+### Delete the first Codespace in account order
+POST {{baseUrl}}/rpc/delete
+Content-Type: application/json
+X-Server-Token: {{serverToken}}
+X-Codespaces-Credentials: {{codespacesCredentialRef}}
+
+{
+  "provider": "codespaces",
+  "target": "first"
+}
+
+### Sweep all registered Codespaces credentials
+POST {{baseUrl}}/rpc/delete
+Content-Type: application/json
+X-Server-Token: {{serverToken}}
+
+{
+  "provider": "codespaces",
+  "target": "all"
+}

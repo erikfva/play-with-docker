@@ -194,6 +194,7 @@ POST /api/v1/rpc/:action
 Supported actions:
 - `ensure`: Checks GitHub via `gh` CLI whether a Codespace already exists for the account. If none exists, creates one using `CODESPACES_DEFAULT_REPOSITORY` (`vm-manager235-1/test`).
 - `list`: Lists live Codespaces for one DB-registered Codespaces credential without creating, starting, stopping, deleting, or persisting any session.
+- `delete`: Deletes inactive Codespaces for a named target or `first`, or sweeps every registered Codespaces credential with `target: "all"`.
 
 List example:
 ```bash
@@ -202,6 +203,28 @@ curl -X POST http://localhost:3000/api/v1/rpc/list \
   -H "x-server-token: $SERVER_TOKEN" \
   -H "x-codespaces-credentials: etecnologysys1alwaysdata" \
   -d '{"provider":"codespaces"}'
+```
+
+Delete examples:
+```bash
+# Delete one named Codespace
+curl -X POST http://localhost:3000/api/v1/rpc/delete \
+  -H "Content-Type: application/json" \
+  -H "x-server-token: $SERVER_TOKEN" \
+  -H "x-codespaces-credentials: etecnologysys1alwaysdata" \
+  -d '{"provider":"codespaces","target":"octocat-test-abc123"}'
+
+# Delete the first stopped Codespace, or sweep every registered account
+curl -X POST http://localhost:3000/api/v1/rpc/delete \
+  -H "Content-Type: application/json" \
+  -H "x-server-token: $SERVER_TOKEN" \
+  -H "x-codespaces-credentials: etecnologysys1alwaysdata" \
+  -d '{"provider":"codespaces","target":"first"}'
+
+curl -X POST http://localhost:3000/api/v1/rpc/delete \
+  -H "Content-Type: application/json" \
+  -H "x-server-token: $SERVER_TOKEN" \
+  -d '{"provider":"codespaces","target":"all"}'
 ```
 
 Example:

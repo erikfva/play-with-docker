@@ -14,6 +14,7 @@ const {
 const { loadCredentialByRef } = require('../db-credentials-loader');
 const { cacheKey, invalidateCache } = require('../status-cache');
 const { getRowValue } = require('../../utils/helpers');
+const { mapWithConcurrency } = require('../../utils/async-helpers');
 const {
   ProviderError,
   ConflictError,
@@ -121,6 +122,44 @@ function formatCodespaceMetadata(space) {
     webIdeUrl: space.web_url || null,
     sshCommand: `gh codespace ssh -c ${space.name}`
   };
+}
+
+function parseDeleteTarget(target) {
+  if (typeof target !== 'string' || !target.trim()) {
+    throw new ProviderError('A valid delete target is required', {
+      code: 'CODESPACES_INVALID_TARGET',
+      statusCode: 400
+    });
+  }
+
+  const trimmed = target.trim();
+  if (trimmed === 'first') return { mode: 'first', target: 'first' };
+  if (trimmed === 'all') return { mode: 'all', target: 'all' };
+  if (!/^[a-zA-Z0-9_-]+$/.test(trimmed) || trimmed.length > 128) {
+    throw new ProviderError('Invalid Codespaces delete target', {
+      code: 'CODESPACES_INVALID_TARGET',
+      statusCode: 400
+    });
+  }
+  return { mode: 'named', target: trimmed };
+}
+
+function sanitizeErrorDetails(details) {
+  if (details === null || details === undefined) return details;
+  if (typeof details === 'string') return redactTokensFromMessage(details);
+  if (Array.isArray(details)) return details.map(sanitizeErrorDetails);
+  if (typeof details !== 'object') return details;
+
+  const sensitive = new Set(['token', 'authorization', 'headers', 'credentialcontent']);
+  const result = {};
+  for (const [key, value] of Object.entries(details)) {
+    if (sensitive.has(key.toLowerCase()) || sensitive.has(key)) {
+      result[key] = '[REDACTED]';
+    } else {
+      result[key] = sanitizeErrorDetails(value);
+    }
+  }
+  return result;
 }
 
 const ensureLocks = new Map();
@@ -1027,6 +1066,311 @@ class CodespacesProvider extends BaseProvider {
         'list'
       );
     }
+  }
+
+  async checkCodespaceInactive(space, credentialFingerprint) {
+    const status = mapState(space.state);
+    if (status !== 'STOPPED') {
+      return {
+        inactive: false,
+        status,
+        reason: ['RUNNING', 'STARTING', 'STOPPING', 'PENDING'].includes(status)
+          ? 'CODESPACE_ACTIVE'
+          : 'CODESPACE_NOT_STOPPED'
+      };
+    }
+
+    const activeSession = await db.get(
+      `SELECT id, status
+       FROM sessions
+       WHERE provider = 'codespaces'
+         AND providerSessionId = ?
+         AND UPPER(COALESCE(status, '')) NOT IN ('STOPPED', 'TERMINATED', 'DELETED', 'FAILED')
+         AND (?::text IS NULL OR credentialFingerprint = ?::text)
+       LIMIT 1`,
+      [space.name, credentialFingerprint || null, credentialFingerprint || null]
+    );
+
+    if (activeSession) {
+      return { inactive: false, status, reason: 'SESSION_ACTIVE' };
+    }
+    return { inactive: true, status, reason: null };
+  }
+
+  async deleteAndReconcileCodespace(token, space, credentialFingerprint) {
+    await githubClient.deleteCodespace(token, space.name);
+    if (credentialFingerprint) {
+      invalidateCache(cacheKey('codespaces', credentialFingerprint));
+    }
+
+    let syncError = null;
+    try {
+      await db.run(
+        `UPDATE sessions
+         SET status = 'TERMINATED'
+         WHERE provider = 'codespaces'
+           AND providerSessionId = ?
+           AND UPPER(COALESCE(status, '')) = 'STOPPED'
+           AND (?::text IS NULL OR credentialFingerprint = ?::text)`,
+        [space.name, credentialFingerprint || null, credentialFingerprint || null]
+      );
+    } catch (error) {
+      const message = redactTokensFromMessage(
+        error?.message || 'Session status could not be synchronized'
+      );
+      console.warn('[Codespaces] Session reconciliation failed:', message);
+      syncError = {
+        scope: 'session-sync',
+        code: error?.code || 'DB_ERROR',
+        message
+      };
+    }
+
+    return {
+      codespace: formatCodespaceMetadata(space),
+      syncError
+    };
+  }
+
+  async deleteCodespaces(options = {}) {
+    const parsed = parseDeleteTarget(options.target);
+    if (parsed.mode === 'all') {
+      return this._deleteAllStoppedCodespaces();
+    }
+
+    if (!options.credentialRef || typeof options.credentialRef !== 'string' ||
+        !options.credentialRef.trim()) {
+      throw new ProviderError('Codespaces credential reference is required', {
+        code: 'CODESPACES_NO_CREDENTIAL',
+        statusCode: 401
+      });
+    }
+
+    const credentialRef = options.credentialRef.trim();
+    try {
+      const { token, credentialFingerprint } =
+        await loadCredentialByRef('codespaces', credentialRef);
+
+      return await withCredentialLock(
+        `codespaces:${credentialFingerprint || credentialRef}`,
+        async () => {
+          if (parsed.mode === 'named') {
+            const space = await githubClient.getCodespace(token, parsed.target, { nocache: true });
+            const inactivity = await this.checkCodespaceInactive(space, credentialFingerprint);
+            if (!inactivity.inactive) {
+              throw new ProviderError('Codespace is not inactive and cannot be deleted', {
+                code: 'CODESPACES_NOT_INACTIVE',
+                statusCode: 409,
+                details: {
+                  target: parsed.target,
+                  state: space.state || null,
+                  status: inactivity.status,
+                  reason: inactivity.reason
+                }
+              });
+            }
+
+            const { codespace, syncError } =
+              await this.deleteAndReconcileCodespace(token, space, credentialFingerprint);
+            return {
+              credentialRef,
+              target: parsed.target,
+              deleted: true,
+              warnings: syncError ? [syncError] : [],
+              codespace
+            };
+          }
+
+          const spaces = await githubClient.listCodespaces(token);
+          const items = Array.isArray(spaces) ? spaces : [];
+          if (items.length === 0) {
+            return {
+              credentialRef,
+              target: 'first',
+              deleted: false,
+              reason: 'NO_CODESPACES',
+              codespace: null
+            };
+          }
+
+          const firstSpace = items[0];
+          const inactivity = await this.checkCodespaceInactive(firstSpace, credentialFingerprint);
+          if (!inactivity.inactive) {
+            throw new ProviderError('Codespace is not inactive and cannot be deleted', {
+              code: 'CODESPACES_NOT_INACTIVE',
+              statusCode: 409,
+              details: {
+                target: 'first',
+                name: firstSpace.name,
+                state: firstSpace.state || null,
+                status: inactivity.status,
+                reason: inactivity.reason
+              }
+            });
+          }
+
+          const { codespace, syncError } =
+            await this.deleteAndReconcileCodespace(token, firstSpace, credentialFingerprint);
+          return {
+            credentialRef,
+            target: 'first',
+            deleted: true,
+            warnings: syncError ? [syncError] : [],
+            codespace
+          };
+        }
+      );
+    } catch (error) {
+      if (error instanceof ProviderError) {
+        throw new ProviderError(redactTokensFromMessage(error.message), {
+          code: error.code,
+          statusCode: error.statusCode,
+          details: sanitizeErrorDetails(error.details)
+        });
+      }
+      throw this.translateError(
+        new Error(redactTokensFromMessage(error?.message)),
+        'delete'
+      );
+    }
+  }
+
+  async _deleteAllStoppedCodespaces() {
+    const rows = await db.all(
+      `SELECT id, name, credentialfingerprint AS "credentialFingerprint"
+       FROM vps
+       WHERE provider = 'codespaces'
+       ORDER BY createdat ASC, id ASC`
+    );
+
+    if (!rows || rows.length === 0) {
+      return {
+        target: 'all',
+        summary: {
+          vpsProcessed: 0,
+          vpsSucceeded: 0,
+          vpsPartial: 0,
+          vpsFailed: 0,
+          totalInspected: 0,
+          deletedCount: 0,
+          skippedCount: 0,
+          errorCount: 0
+        },
+        results: []
+      };
+    }
+
+    const settled = await mapWithConcurrency(rows, 4, async (row) => {
+      const result = {
+        credentialRef: row.name,
+        status: 'ok',
+        deleted: [],
+        skipped: [],
+        errors: []
+      };
+
+      try {
+        const { token, credentialFingerprint } =
+          await loadCredentialByRef('codespaces', row.name);
+
+        await withCredentialLock(
+          `codespaces:${credentialFingerprint || row.name}`,
+          async () => {
+            const spaces = await githubClient.listCodespaces(token);
+            for (const space of (Array.isArray(spaces) ? spaces : [])) {
+              let inactivity;
+              try {
+                inactivity = await this.checkCodespaceInactive(space, credentialFingerprint);
+              } catch (error) {
+                result.errors.push({
+                  scope: 'codespace',
+                  name: space.name,
+                  code: error?.code || 'DB_ERROR',
+                  message: redactTokensFromMessage(error?.message || 'Codespace check failed')
+                });
+                continue;
+              }
+
+              if (!inactivity.inactive) {
+                result.skipped.push({
+                  name: space.name,
+                  state: space.state || null,
+                  status: inactivity.status,
+                  reason: inactivity.reason
+                });
+                continue;
+              }
+
+              try {
+                const { codespace, syncError } =
+                  await this.deleteAndReconcileCodespace(token, space, credentialFingerprint);
+                result.deleted.push(codespace);
+                if (syncError) {
+                  result.errors.push({ ...syncError, name: space.name });
+                }
+              } catch (error) {
+                result.errors.push({
+                  scope: 'codespace',
+                  name: space.name,
+                  code: error?.code || 'CODESPACES_API_ERROR',
+                  message: redactTokensFromMessage(error?.message || 'Codespace deletion failed')
+                });
+              }
+            }
+          }
+        );
+      } catch (error) {
+        result.errors.push({
+          scope: 'vps',
+          name: null,
+          code: error?.code || 'CODESPACES_API_ERROR',
+          message: redactTokensFromMessage(error?.message || 'Codespaces sweep failed')
+        });
+      }
+
+      if (result.errors.length === 0) {
+        result.status = 'ok';
+      } else if (result.deleted.length > 0 || result.skipped.length > 0) {
+        result.status = 'partial';
+      } else {
+        result.status = 'failed';
+      }
+      return result;
+    });
+
+    const results = settled.map((entry) => entry.status === 'fulfilled'
+      ? entry.value
+      : {
+          credentialRef: null,
+          status: 'failed',
+          deleted: [],
+          skipped: [],
+          errors: [{
+            scope: 'vps',
+            name: null,
+            code: 'CODESPACES_API_ERROR',
+            message: 'Codespaces sweep failed'
+          }]
+        });
+
+    const summary = {
+      vpsProcessed: results.length,
+      vpsSucceeded: results.filter((result) => result.status === 'ok').length,
+      vpsPartial: results.filter((result) => result.status === 'partial').length,
+      vpsFailed: results.filter((result) => result.status === 'failed').length,
+      totalInspected: results.reduce(
+        (sum, result) => sum +
+          result.deleted.length +
+          result.skipped.length +
+          result.errors.filter((error) => error.scope === 'codespace').length,
+        0
+      ),
+      deletedCount: results.reduce((sum, result) => sum + result.deleted.length, 0),
+      skippedCount: results.reduce((sum, result) => sum + result.skipped.length, 0),
+      errorCount: results.reduce((sum, result) => sum + result.errors.length, 0)
+    };
+
+    return { target: 'all', summary, results };
   }
 
   async ensureCodespace(options = {}) {
