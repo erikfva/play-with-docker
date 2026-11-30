@@ -274,11 +274,12 @@ Implemented in `src/services/providers/codespaces-provider.js` + `src/services/p
 7. **Terminate** — **stops** the codespace (not deletes), fire-and-forgets a background cleanup script, then the route marks the row `TERMINATED` (retained in DB).
 
 ### Dedicated RPC Endpoint (`POST /api/v1/rpc/:action`)
-Implemented in `src/routes/codespaces-rpc.js` and `CodespacesProvider.ensureCodespace()`.
+Implemented in `src/routes/codespaces-rpc.js` and `CodespacesProvider.ensureCodespace()`, `listCodespaces()`, and `deleteCodespaces()`.
 - **Purpose**: Dedicated action-routed endpoint separate from `POST /api/v1/sessions` (which remains dedicated to adopting/starting existing Codespaces and provisioning Docker/PaaS containers).
 - **Supported actions**: `ensure` (`POST /api/v1/rpc/ensure`), `list` (`POST /api/v1/rpc/list`), and `delete` (`POST /api/v1/rpc/delete`).
 - `list` (`POST /api/v1/rpc/list`) queries the live GitHub account for one DB-registered Codespaces credential and returns a normalized, read-only `codespaces` array. It never mutates a Codespace or `sessions` row.
 - `delete` (`POST /api/v1/rpc/delete`) accepts a named Codespace, `first`, or `all`; it deletes only stopped Codespaces and reconciles matching local `STOPPED` sessions to `TERMINATED`.
+- `first` inspects only the first Codespace returned by GitHub; it does not search for the first stopped one. `all` sweeps every registered Codespaces credential and needs no credential header.
 - **Request body**: Requires `provider: "codespaces"`; currently supported provider is Codespaces.
 - **Flow**:
   1. Loads token strictly from the `vps` database table via `loadCredentialByRef('codespaces', credentialRef)`.

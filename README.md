@@ -214,13 +214,14 @@ curl -X POST http://localhost:3000/api/v1/rpc/delete \
   -H "x-codespaces-credentials: etecnologysys1alwaysdata" \
   -d '{"provider":"codespaces","target":"octocat-test-abc123"}'
 
-# Delete the first stopped Codespace, or sweep every registered account
+# Delete the first Codespace returned by GitHub (it must be stopped)
 curl -X POST http://localhost:3000/api/v1/rpc/delete \
   -H "Content-Type: application/json" \
   -H "x-server-token: $SERVER_TOKEN" \
   -H "x-codespaces-credentials: etecnologysys1alwaysdata" \
   -d '{"provider":"codespaces","target":"first"}'
 
+# Delete every stopped Codespace across registered accounts (no credential header needed)
 curl -X POST http://localhost:3000/api/v1/rpc/delete \
   -H "Content-Type: application/json" \
   -H "x-server-token: $SERVER_TOKEN" \

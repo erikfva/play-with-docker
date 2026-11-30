@@ -1,6 +1,6 @@
 # LAB-016 Implementation Plan: Codespaces RPC `delete` Action
 
-**Status: Planned** (2026-11-29)  
+**Status: Implemented** (2026-11-29; focused RPC tests pass; full suite has unrelated failures)
 **Related**: [LAB-016 Spec](file:///config/workspace/play-with-docker/ai/LAB-016_codespaces_rpc_delete/spec.md), [LAB-015 Spec](file:///config/workspace/play-with-docker/ai/LAB-015_codespaces_rpc_list/spec.md), [LAB-014 Spec](file:///config/workspace/play-with-docker/ai/LAB-014_codespaces_rpc/spec.md)
 
 ## Goal
@@ -61,6 +61,7 @@ Add the `delete` action under `POST /api/v1/rpc/:action` (`POST /api/v1/rpc/dele
      ```
      - If a matching row exists, return `{ inactive: false, status, reason: 'SESSION_ACTIVE' }`.
    - Otherwise return `{ inactive: true, status, reason: null }`.
+   - Run this query on the PostgreSQL client already holding the credential advisory lock, avoiding a second pool checkout during GitHub calls.
 
 4. **Add shared delete + local session reconciliation helper (`deleteAndReconcileCodespace(token, space, credentialFingerprint)`)**:
    - Call `await githubClient.deleteCodespace(token, space.name)`.
@@ -76,6 +77,7 @@ Add the `delete` action under `POST /api/v1/rpc/:action` (`POST /api/v1/rpc/dele
      ```
    - Wrap only the DB `UPDATE` in `try/catch`: if it fails, log a warning passing the message through `redactTokensFromMessage` and return `syncError: { scope: 'session-sync', code: err?.code || 'DB_ERROR', message: redactTokensFromMessage(err?.message || 'Session status could not be synchronized') }`.
    - Return `{ codespace: formatCodespaceMetadata(space), syncError: null }` (or the captured `syncError`).
+   - Reuse the advisory-lock client for the reconciliation update.
 
 5. **Add `async deleteCodespaces(options = {})` on `CodespacesProvider`**:
    - Parse `const parsed = parseDeleteTarget(options.target)`.
@@ -102,7 +104,7 @@ Add the `delete` action under `POST /api/v1/rpc/:action` (`POST /api/v1/rpc/dele
        - Otherwise translate via `this.translateError(new Error(redactTokensFromMessage(error.message)), 'delete')`.
 
 6. **Add batch helper `_deleteAllStoppedCodespaces()` (and status/summary aggregators)**:
-   - Query `SELECT id, name, credentialfingerprint AS "credentialFingerprint" FROM vps WHERE provider = 'codespaces' ORDER BY createdat ASC, id ASC`.
+   - Select only `name` from `vps` rows with `provider = 'codespaces'`, ordered by `createdat ASC, id ASC`; obtain fingerprints from `loadCredentialByRef`.
    - If `rows.length === 0`, return `{ target: 'all', summary: { vpsProcessed: 0, vpsSucceeded: 0, vpsPartial: 0, vpsFailed: 0, totalInspected: 0, deletedCount: 0, skippedCount: 0, errorCount: 0 }, results: [] }`.
    - Process `rows` with `mapWithConcurrency(rows, 4, async (row) => ...)`:
      - Initialize `{ credentialRef: row.name, status: 'ok', deleted: [], skipped: [], errors: [] }`.

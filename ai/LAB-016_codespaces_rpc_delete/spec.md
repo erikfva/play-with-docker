@@ -117,7 +117,7 @@
   - When mode is **`all`**, `credentialRef` is **not required** (if supplied in headers or body, it is ignored so existing HTTP templates with `X-Codespaces-Credentials` still work when `target` is `"all"`).
 - Strict DB-only credential resolution:
   - Single-credential modes (`named`, `first`) call `loadCredentialByRef('codespaces', credentialRef.trim())` (`404 VPS_NOT_FOUND` if missing; `400 VPS_CONTENT_INVALID` / `400 CODESPACES_NO_CREDENTIAL` if malformed).
-  - `all` mode queries `SELECT id, name, credentialfingerprint AS "credentialFingerprint" FROM vps WHERE provider = 'codespaces' ORDER BY createdat ASC, id ASC` and resolves each row's token via `loadCredentialByRef('codespaces', row.name)`.
+  - `all` mode selects only `name` from matching `vps` rows (ordered by `createdat`, then `id`) and resolves each row's token and fingerprint via `loadCredentialByRef('codespaces', row.name)`.
   - Never fall back to filesystem (`credentials-loader.js`), S3, or `process.env.GH_TOKEN` / `process.env.GITHUB_TOKEN`.
   - Never expose `credentialcontent` or GitHub tokens in API responses, error details, or logs.
 
@@ -395,14 +395,15 @@ Each entry in `results[].errors` has the shape `{ "scope": "vps" | "codespace" |
   - Add provider unit tests in [tests/codespaces-rpc-provider.test.js](file:///config/workspace/play-with-docker/tests/codespaces-rpc-provider.test.js) covering `deleteCodespaces` (`named` inactive vs active vs 404, `first` inactive vs active vs empty `[]`, `all` across multiple `vps` rows with active skipping, `ok`/`partial`/`failed` status + `summary` invariants, DB active-session guard, local `STOPPED` → `'TERMINATED'` reconciliation, `status-cache` invalidation, per-VPS error isolation, and token redaction).
   - Update [tests/http/LAB-014-codespaces-rpc.http](file:///config/workspace/play-with-docker/tests/http/LAB-014-codespaces-rpc.http) (or add `tests/http/LAB-016-codespaces-rpc-delete.http`) with named, `"first"`, and `"all"` examples, and update [ai/project-overview.md](file:///config/workspace/play-with-docker/ai/project-overview.md) and [README.md](file:///config/workspace/play-with-docker/README.md).
 
-## Risks and Decisions to Resolve During Implementation
+## Decisions
 
 1. **`FAILED` Codespaces vs strictly `STOPPED`**:
-   - **Proposed**: Treat `mapState(space.state) === 'STOPPED'` (`Shutdown`, `Archived`, `Unavailable`, `Moved`) as inactive/stopped, matching `"all" to delete all stopped (inactive) codespaces`. Confirm during implementation whether GitHub `Failed` (`mapState === 'FAILED'`) should also be considered deletable/inactive or kept separate.
+   - **Decided**: Only `mapState(space.state) === 'STOPPED'` (`Shutdown`, `Archived`, `Unavailable`, `Moved`) is deletable. GitHub `Failed` (`mapState === 'FAILED'`) remains protected as not stopped.
 2. **Local `STOPPED` `sessions` rows reconciled to `'TERMINATED'` (Decided)**:
    - **Resolved**: Because `idx_sessions_codespaces_active_token` ([src/db/db.js](file:///config/workspace/play-with-docker/src/db/db.js)) and [src/services/session-in-use.js](file:///config/workspace/play-with-docker/src/services/session-in-use.js) treat `STOPPED` rows as non-terminal (`sessionActive = true`), `deleteCodespaces` reconciles matching local `STOPPED` `sessions` rows to `'TERMINATED'` immediately after `githubClient.deleteCodespace` succeeds. Active rows (`RUNNING`, `STARTING`, `PENDING`, `STOPPING`) remain blocked by the FR-3 guard and are never mutated.
 3. **Empty account on `target: "first"` (`200` `deleted: false` vs `404 CODESPACES_NOT_FOUND`)**:
-   - **Proposed**: Return `200 OK` with `{ deleted: false, reason: 'NO_CODESPACES', codespace: null }` so `"first"` behaves consistently with `"all"` (idempotent cleanup when nothing exists), while an explicitly named target that does not exist returns `404 CODESPACES_NOT_FOUND`.
+   - **Decided**: Return `200 OK` with `{ deleted: false, reason: 'NO_CODESPACES', codespace: null }` for an empty list; an explicitly named target that does not exist returns `404 CODESPACES_NOT_FOUND`.
+   - **Clarification**: `"first"` inspects `items[0]` only and never searches for the first stopped Codespace.
 4. **Reserved target keywords `"first"` and `"all"` (Decided)**:
    - **Resolved**: `"first"` and `"all"` are explicitly reserved selector keywords; named targets cannot use those exact strings.
 5. **Rate limits during `target: "all"` across many VPS rows**:
@@ -410,9 +411,9 @@ Each entry in `results[].errors` has the shape `{ "scope": "vps" | "codespace" |
 
 ## Implementation Checklist
 
-- [ ] Register `'delete'` in `ACTIONS` in [src/routes/codespaces-rpc.js](file:///config/workspace/play-with-docker/src/routes/codespaces-rpc.js) with optional `credentialRef` extraction at the route level so `target: "all"` does not require `X-Codespaces-Credentials`.
-- [ ] Implement `CodespacesProvider.deleteCodespaces(options)` in [src/services/providers/codespaces-provider.js](file:///config/workspace/play-with-docker/src/services/providers/codespaces-provider.js) supporting `named` (excluding reserved `"first"`/`"all"`), `"first"`, and `"all"` targets, strict DB credential resolution, `withCredentialLock`, inactive-only verification (GitHub `STOPPED` + local `sessions` active check), local `STOPPED` → `'TERMINATED'` reconciliation, `status-cache` invalidation, deterministic `ok`/`partial`/`failed` batch reporting, and token redaction.
-- [ ] Keep `POST /api/v1/rpc/ensure`, `POST /api/v1/rpc/list`, `POST /api/v1/sessions`, and `BaseProvider` unchanged.
-- [ ] Update [tests/codespaces-rpc-route.test.js](file:///config/workspace/play-with-docker/tests/codespaces-rpc-route.test.js) (`supportedActions` `['ensure', 'list', 'delete']` and route tests for `delete`).
-- [ ] Add unit tests for `deleteCodespaces` in [tests/codespaces-rpc-provider.test.js](file:///config/workspace/play-with-docker/tests/codespaces-rpc-provider.test.js) covering `named`, `"first"`, `"all"`, active-protection `409`, `404`, `ok`/`partial`/`failed` summary rules, local `STOPPED` → `'TERMINATED'` reconciliation, `status-cache` invalidation, per-VPS error isolation, and token redaction.
-- [ ] Document `POST {{baseUrl}}/rpc/delete` (`named`, `"first"`, `"all"`) in [tests/http/LAB-014-codespaces-rpc.http](file:///config/workspace/play-with-docker/tests/http/LAB-014-codespaces-rpc.http) (or `tests/http/LAB-016-codespaces-rpc-delete.http`), [ai/project-overview.md](file:///config/workspace/play-with-docker/ai/project-overview.md), and [README.md](file:///config/workspace/play-with-docker/README.md).
+- [x] Register `'delete'` in `ACTIONS` in [src/routes/codespaces-rpc.js](file:///config/workspace/play-with-docker/src/routes/codespaces-rpc.js) with optional `credentialRef` extraction at the route level so `target: "all"` does not require `X-Codespaces-Credentials`.
+- [x] Implement `CodespacesProvider.deleteCodespaces(options)` in [src/services/providers/codespaces-provider.js](file:///config/workspace/play-with-docker/src/services/providers/codespaces-provider.js) supporting `named` (excluding reserved `"first"`/`"all"`), `"first"`, and `"all"` targets, strict DB credential resolution, `withCredentialLock`, inactive-only verification (GitHub `STOPPED` + local `sessions` active check), local `STOPPED` → `'TERMINATED'` reconciliation, `status-cache` invalidation, deterministic `ok`/`partial`/`failed` batch reporting, and token redaction.
+- [x] Keep `POST /api/v1/rpc/ensure`, `POST /api/v1/rpc/list`, `POST /api/v1/sessions`, and `BaseProvider` unchanged.
+- [x] Update [tests/codespaces-rpc-route.test.js](file:///config/workspace/play-with-docker/tests/codespaces-rpc-route.test.js) (`supportedActions` `['ensure', 'list', 'delete']` and route tests for `delete`).
+- [x] Add unit tests for `deleteCodespaces` in [tests/codespaces-rpc-provider.test.js](file:///config/workspace/play-with-docker/tests/codespaces-rpc-provider.test.js) covering `named`, `"first"`, `"all"`, active-protection `409`, `404`, `ok`/`partial`/`failed` summary rules, local `STOPPED` → `'TERMINATED'` reconciliation, `status-cache` invalidation, per-VPS error isolation, and token redaction.
+- [x] Document `POST {{baseUrl}}/rpc/delete` (`named`, `"first"`, `"all"`) in [tests/http/LAB-016-codespaces-rpc-delete.http](file:///config/workspace/play-with-docker/tests/http/LAB-016-codespaces-rpc-delete.http), [ai/project-overview.md](file:///config/workspace/play-with-docker/ai/project-overview.md), and [README.md](file:///config/workspace/play-with-docker/README.md).

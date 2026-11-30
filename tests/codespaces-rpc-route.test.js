@@ -297,6 +297,12 @@ test('POST /api/v1/rpc/delete is protected by requireServerToken', async () => {
       body: { provider: 'codespaces', target: 'first' }
     });
     assert.strictEqual(res.status, 401);
+
+    const resBadAuth = await requestApp(app, 'POST', '/api/v1/rpc/delete', {
+      headers: { 'x-server-token': 'wrong-token' },
+      body: { provider: 'codespaces', target: 'first' }
+    });
+    assert.strictEqual(resBadAuth.status, 401);
   } finally {
     process.env.SERVER_TOKEN = originalToken;
   }
@@ -338,4 +344,25 @@ test('POST /api/v1/rpc/delete validates provider and forwards credentials and ta
   assert.strictEqual(allRes.status, 200);
   assert.strictEqual(receivedOptions.credentialRef, null);
   assert.strictEqual(receivedOptions.target, 'all');
+});
+
+test('POST /api/v1/rpc/delete maps provider errors to their specified HTTP statuses', async () => {
+  const providerErrors = new Map([
+    ['CODESPACES_INVALID_TARGET', 400],
+    ['CODESPACES_NO_CREDENTIAL', 401],
+    ['CODESPACES_NOT_FOUND', 404],
+    ['CODESPACES_NOT_INACTIVE', 409]
+  ]);
+  for (const [code, status] of providerErrors) {
+    const errorApp = createTestApp({
+      deleteCodespaces: async () => {
+        throw Object.assign(new Error(code), { code, statusCode: status });
+      }
+    });
+    const response = await requestApp(errorApp, 'POST', '/api/v1/rpc/delete', {
+      body: { provider: 'codespaces', target: 'first' }
+    });
+    assert.strictEqual(response.status, status);
+    assert.strictEqual(response.body.code, code);
+  }
 });

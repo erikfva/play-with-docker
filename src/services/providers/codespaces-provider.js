@@ -144,19 +144,49 @@ function parseDeleteTarget(target) {
   return { mode: 'named', target: trimmed };
 }
 
-function sanitizeErrorDetails(details) {
-  if (details === null || details === undefined) return details;
-  if (typeof details === 'string') return redactTokensFromMessage(details);
-  if (Array.isArray(details)) return details.map(sanitizeErrorDetails);
-  if (typeof details !== 'object') return details;
+const SAFE_ERROR_DETAIL_FIELDS = new Set([
+  'target',
+  'name',
+  'state',
+  'status',
+  'reason',
+  'supportedactions',
+  'supportedproviders'
+]);
+const SENSITIVE_ERROR_DETAIL_FIELDS = new Set([
+  'token',
+  'authorization',
+  'headers',
+  'credentialcontent',
+  'secret',
+  'password',
+  'cookie',
+  'xservertoken',
+  'apikey'
+]);
 
-  const sensitive = new Set(['token', 'authorization', 'headers', 'credentialcontent']);
+function sanitizeErrorDetails(details, seen = new WeakSet(), key = '') {
+  if (details === null || details === undefined) return details;
+  if (typeof details === 'string') {
+    return SAFE_ERROR_DETAIL_FIELDS.has(key.toLowerCase())
+      ? details
+      : redactTokensFromMessage(details);
+  }
+  if (typeof details !== 'object') return details;
+  if (seen.has(details)) return '[Circular]';
+  seen.add(details);
+
+  if (Array.isArray(details)) {
+    return details.map((value) => sanitizeErrorDetails(value, seen, key));
+  }
+
   const result = {};
   for (const [key, value] of Object.entries(details)) {
-    if (sensitive.has(key.toLowerCase()) || sensitive.has(key)) {
+    const normalizedKey = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (SENSITIVE_ERROR_DETAIL_FIELDS.has(normalizedKey)) {
       result[key] = '[REDACTED]';
     } else {
-      result[key] = sanitizeErrorDetails(value);
+      result[key] = sanitizeErrorDetails(value, seen, key);
     }
   }
   return result;
@@ -188,7 +218,7 @@ async function withCredentialLock(key, fn) {
       [key]
     );
     lockAcquired = true;
-    return await fn();
+    return await fn(client);
   } finally {
     try {
       if (client) {
@@ -1068,7 +1098,7 @@ class CodespacesProvider extends BaseProvider {
     }
   }
 
-  async checkCodespaceInactive(space, credentialFingerprint) {
+  async checkCodespaceInactive(space, credentialFingerprint, queryClient) {
     const status = mapState(space.state);
     if (status !== 'STOPPED') {
       return {
@@ -1080,16 +1110,29 @@ class CodespacesProvider extends BaseProvider {
       };
     }
 
-    const activeSession = await db.get(
-      `SELECT id, status
+    const query = queryClient
+      ? `SELECT id, status
+       FROM sessions
+       WHERE provider = 'codespaces'
+         AND providerSessionId = $1
+         AND UPPER(COALESCE(status, '')) NOT IN ('STOPPED', 'TERMINATED', 'DELETED', 'FAILED')
+         AND ($2::text IS NULL OR credentialFingerprint = $3::text)
+       LIMIT 1`
+      : `SELECT id, status
        FROM sessions
        WHERE provider = 'codespaces'
          AND providerSessionId = ?
          AND UPPER(COALESCE(status, '')) NOT IN ('STOPPED', 'TERMINATED', 'DELETED', 'FAILED')
          AND (?::text IS NULL OR credentialFingerprint = ?::text)
-       LIMIT 1`,
-      [space.name, credentialFingerprint || null, credentialFingerprint || null]
-    );
+       LIMIT 1`;
+    const params = [
+      space.name,
+      credentialFingerprint || null,
+      credentialFingerprint || null
+    ];
+    const activeSession = queryClient
+      ? (await queryClient.query(query, params)).rows[0] || null
+      : await db.get(query, params);
 
     if (activeSession) {
       return { inactive: false, status, reason: 'SESSION_ACTIVE' };
@@ -1097,23 +1140,43 @@ class CodespacesProvider extends BaseProvider {
     return { inactive: true, status, reason: null };
   }
 
-  async deleteAndReconcileCodespace(token, space, credentialFingerprint) {
+  async deleteAndReconcileCodespace(
+    token,
+    space,
+    credentialFingerprint,
+    invalidate = true,
+    queryClient
+  ) {
     await githubClient.deleteCodespace(token, space.name);
-    if (credentialFingerprint) {
+    if (invalidate && credentialFingerprint) {
       invalidateCache(cacheKey('codespaces', credentialFingerprint));
     }
 
     let syncError = null;
     try {
-      await db.run(
-        `UPDATE sessions
-         SET status = 'TERMINATED'
-         WHERE provider = 'codespaces'
-           AND providerSessionId = ?
-           AND UPPER(COALESCE(status, '')) = 'STOPPED'
-           AND (?::text IS NULL OR credentialFingerprint = ?::text)`,
-        [space.name, credentialFingerprint || null, credentialFingerprint || null]
-      );
+      const query = queryClient
+        ? `UPDATE sessions
+           SET status = 'TERMINATED'
+           WHERE provider = 'codespaces'
+             AND providerSessionId = $1
+             AND UPPER(COALESCE(status, '')) = 'STOPPED'
+             AND ($2::text IS NULL OR credentialFingerprint = $3::text)`
+        : `UPDATE sessions
+             SET status = 'TERMINATED'
+             WHERE provider = 'codespaces'
+               AND providerSessionId = ?
+               AND UPPER(COALESCE(status, '')) = 'STOPPED'
+               AND (?::text IS NULL OR credentialFingerprint = ?::text)`;
+      const params = [
+        space.name,
+        credentialFingerprint || null,
+        credentialFingerprint || null
+      ];
+      if (queryClient) {
+        await queryClient.query(query, params);
+      } else {
+        await db.run(query, params);
+      }
     } catch (error) {
       const message = redactTokensFromMessage(
         error?.message || 'Session status could not be synchronized'
@@ -1153,10 +1216,14 @@ class CodespacesProvider extends BaseProvider {
 
       return await withCredentialLock(
         `codespaces:${credentialFingerprint || credentialRef}`,
-        async () => {
+        async (queryClient) => {
           if (parsed.mode === 'named') {
             const space = await githubClient.getCodespace(token, parsed.target, { nocache: true });
-            const inactivity = await this.checkCodespaceInactive(space, credentialFingerprint);
+            const inactivity = await this.checkCodespaceInactive(
+              space,
+              credentialFingerprint,
+              queryClient
+            );
             if (!inactivity.inactive) {
               throw new ProviderError('Codespace is not inactive and cannot be deleted', {
                 code: 'CODESPACES_NOT_INACTIVE',
@@ -1171,7 +1238,13 @@ class CodespacesProvider extends BaseProvider {
             }
 
             const { codespace, syncError } =
-              await this.deleteAndReconcileCodespace(token, space, credentialFingerprint);
+              await this.deleteAndReconcileCodespace(
+                token,
+                space,
+                credentialFingerprint,
+                true,
+                queryClient
+              );
             return {
               credentialRef,
               target: parsed.target,
@@ -1194,7 +1267,11 @@ class CodespacesProvider extends BaseProvider {
           }
 
           const firstSpace = items[0];
-          const inactivity = await this.checkCodespaceInactive(firstSpace, credentialFingerprint);
+          const inactivity = await this.checkCodespaceInactive(
+            firstSpace,
+            credentialFingerprint,
+            queryClient
+          );
           if (!inactivity.inactive) {
             throw new ProviderError('Codespace is not inactive and cannot be deleted', {
               code: 'CODESPACES_NOT_INACTIVE',
@@ -1210,7 +1287,13 @@ class CodespacesProvider extends BaseProvider {
           }
 
           const { codespace, syncError } =
-            await this.deleteAndReconcileCodespace(token, firstSpace, credentialFingerprint);
+            await this.deleteAndReconcileCodespace(
+              token,
+              firstSpace,
+              credentialFingerprint,
+              true,
+              queryClient
+            );
           return {
             credentialRef,
             target: 'first',
@@ -1237,7 +1320,7 @@ class CodespacesProvider extends BaseProvider {
 
   async _deleteAllStoppedCodespaces() {
     const rows = await db.all(
-      `SELECT id, name, credentialfingerprint AS "credentialFingerprint"
+      `SELECT name
        FROM vps
        WHERE provider = 'codespaces'
        ORDER BY createdat ASC, id ASC`
@@ -1275,12 +1358,16 @@ class CodespacesProvider extends BaseProvider {
 
         await withCredentialLock(
           `codespaces:${credentialFingerprint || row.name}`,
-          async () => {
+          async (queryClient) => {
             const spaces = await githubClient.listCodespaces(token);
             for (const space of (Array.isArray(spaces) ? spaces : [])) {
               let inactivity;
               try {
-                inactivity = await this.checkCodespaceInactive(space, credentialFingerprint);
+                inactivity = await this.checkCodespaceInactive(
+                  space,
+                  credentialFingerprint,
+                  queryClient
+                );
               } catch (error) {
                 result.errors.push({
                   scope: 'codespace',
@@ -1303,7 +1390,13 @@ class CodespacesProvider extends BaseProvider {
 
               try {
                 const { codespace, syncError } =
-                  await this.deleteAndReconcileCodespace(token, space, credentialFingerprint);
+                  await this.deleteAndReconcileCodespace(
+                    token,
+                    space,
+                    credentialFingerprint,
+                    false,
+                    queryClient
+                  );
                 result.deleted.push(codespace);
                 if (syncError) {
                   result.errors.push({ ...syncError, name: space.name });
@@ -1319,6 +1412,9 @@ class CodespacesProvider extends BaseProvider {
             }
           }
         );
+        if (result.deleted.length > 0 && credentialFingerprint) {
+          invalidateCache(cacheKey('codespaces', credentialFingerprint));
+        }
       } catch (error) {
         result.errors.push({
           scope: 'vps',
@@ -1338,10 +1434,10 @@ class CodespacesProvider extends BaseProvider {
       return result;
     });
 
-    const results = settled.map((entry) => entry.status === 'fulfilled'
+    const results = settled.map((entry, index) => entry.status === 'fulfilled'
       ? entry.value
       : {
-          credentialRef: null,
+          credentialRef: rows[index]?.name || null,
           status: 'failed',
           deleted: [],
           skipped: [],
