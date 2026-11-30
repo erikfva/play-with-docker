@@ -66,6 +66,36 @@ const ACTIONS = new Map([
         }
       };
     }
+  ],
+  [
+    'delete',
+    async (provider, req) => {
+      const headerRef = req.headers['x-codespaces-credentials'];
+      const bodyRef = req.body?.credentialRef;
+      if ((headerRef !== undefined && typeof headerRef !== 'string') ||
+          (!(typeof headerRef === 'string' && headerRef.trim()) &&
+            bodyRef !== undefined && bodyRef !== null && typeof bodyRef !== 'string')) {
+        throw new ProviderError('Invalid Codespaces credential reference', {
+          code: 'VPS_INVALID_PARAM',
+          statusCode: 400
+        });
+      }
+
+      const credentialRef = getCodespacesCredentialRef(req);
+      const payload = {
+        ...(req.body || {}),
+        credentialRef
+      };
+      const result = await provider.deleteCodespaces(payload);
+      return {
+        statusCode: 200,
+        data: {
+          action: 'delete',
+          provider: 'codespaces',
+          ...result
+        }
+      };
+    }
   ]
 ]);
 

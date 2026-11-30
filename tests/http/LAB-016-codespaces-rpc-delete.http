@@ -1,0 +1,46 @@
+@baseUrl = http://localhost:3200/api/v1
+@serverToken = {{$dotenv SERVER_TOKEN}}
+@codespacesCredentialRef = vm-manager234
+
+### Delete a named inactive Codespace
+POST {{baseUrl}}/rpc/delete
+Content-Type: application/json
+X-Server-Token: {{serverToken}}
+X-Codespaces-Credentials: {{codespacesCredentialRef}}
+
+{
+  "provider": "codespaces",
+  "target": "my-codespace-name"
+}
+
+### Delete the first Codespace in account order (409 if it is not stopped)
+POST {{baseUrl}}/rpc/delete
+Content-Type: application/json
+X-Server-Token: {{serverToken}}
+X-Codespaces-Credentials: {{codespacesCredentialRef}}
+
+{
+  "provider": "codespaces",
+  "target": "first"
+}
+
+### Sweep one registered Codespaces credential
+POST {{baseUrl}}/rpc/delete
+Content-Type: application/json
+X-Server-Token: {{serverToken}}
+X-Codespaces-Credentials: {{codespacesCredentialRef}}
+
+{
+  "provider": "codespaces",
+  "target": "all"
+}
+
+### Sweep all registered Codespaces credentials
+POST {{baseUrl}}/rpc/delete
+Content-Type: application/json
+X-Server-Token: {{serverToken}}
+
+{
+  "provider": "codespaces",
+  "target": "all"
+}
