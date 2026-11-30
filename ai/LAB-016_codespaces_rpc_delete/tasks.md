@@ -29,27 +29,27 @@
   - For `named`: fetch live uncached Codespace (`githubClient.getCodespace(token, target, { nocache: true })`), enforce `checkCodespaceInactive` (`409 CODESPACES_NOT_INACTIVE`), delete + reconcile, and return `{ credentialRef, target, deleted: true, warnings, codespace }`.
   - For `first`: fetch `githubClient.listCodespaces(token)`, return `{ credentialRef, target: 'first', deleted: false, reason: 'NO_CODESPACES', codespace: null }` if empty, inspect `items[0]` only (`409 CODESPACES_NOT_INACTIVE` if not inactive), delete + reconcile, and return `{ credentialRef, target: 'first', deleted: true, warnings, codespace }`.
   - Sanitize both `error.message` and `error.details` (`redactTokensFromMessage` + `sanitizeErrorDetails`) on caught errors.
-- [x] **TASK-016-06**: Implement `_deleteAllStoppedCodespaces()` for `target: "all"` in `src/services/providers/codespaces-provider.js`:
-  - Query all `vps` rows with `provider = 'codespaces'` (returning zeroed `summary` and `results: []` when empty).
+- [x] **TASK-016-06**: Implement `_deleteAllStoppedCodespaces(credentialRef)` for `target: "all"` in `src/services/providers/codespaces-provider.js`:
+  - Query matching `vps` rows with `provider = 'codespaces'` (scoped by `name = ?` when `credentialRef` is provided, returning `404 VPS_NOT_FOUND` if not found; or all rows when omitted, returning zeroed `summary` and `results: []` when empty).
   - Process rows with `mapWithConcurrency(rows, 4, ...)` and per-row `withCredentialLock`, isolating `scope: 'vps'`, `scope: 'codespace'`, and `scope: 'session-sync'` errors with token redaction.
   - Skip active/non-stopped Codespaces (`CODESPACE_ACTIVE`, `CODESPACE_NOT_STOPPED`, `SESSION_ACTIVE`), delete all stopped Codespaces, reconcile `STOPPED` → `'TERMINATED'`, and invalidate `status-cache.js` whenever `deleted.length > 0`.
   - Compute deterministic per-VPS `status` (`'ok'`, `'partial'`, `'failed'`) and `summary` counters (`vpsProcessed`, `vpsSucceeded`, `vpsPartial`, `vpsFailed`, `totalInspected`, `deletedCount`, `skippedCount`, `errorCount`).
 
 ### Phase 2: Route Registration (`src/routes/codespaces-rpc.js`)
 - [x] **TASK-016-07**: Register `'delete'` in the `ACTIONS` `Map` in `src/routes/codespaces-rpc.js`:
-  - Extract optional `credentialRef` via `getCodespacesCredentialRef(req)` so `target: "all"` works without `X-Codespaces-Credentials` while `named`/`first` enforce `401 CODESPACES_NO_CREDENTIAL` in `deleteCodespaces`.
+  - Extract optional `credentialRef` via `getCodespacesCredentialRef(req)` so `target: "all"` scopes to that registered account when provided, sweeps all accounts when omitted, and `named`/`first` enforce `401 CODESPACES_NO_CREDENTIAL` in `deleteCodespaces`.
   - Delegate to `provider.deleteCodespaces({ ...(req.body || {}), credentialRef })`.
   - Return `{ statusCode: 200, data: { action: 'delete', provider: 'codespaces', ...result } }`.
 
 ### Phase 3: Test Suite Updates
 - [x] **TASK-016-08**: Update route tests in `tests/codespaces-rpc-route.test.js`:
   - Update `supportedActions` assertions to `['ensure', 'list', 'delete']`.
-  - Add route tests for `POST /api/v1/rpc/delete`: `requireServerToken` auth (`401`), `provider` validation (`400 CODESPACES_INVALID_PROVIDER`), `credentialRef` forwarding (header vs body, omitted for `target: "all"`), `200 OK` success responses, and `mapErrorToHttp` mapping for `400`/`401`/`404`/`409`.
+  - Add route tests for `POST /api/v1/rpc/delete`: `requireServerToken` auth (`401`), `provider` validation (`400 CODESPACES_INVALID_PROVIDER`), `credentialRef` forwarding (header vs body, scoped vs unscoped `target: "all"`), non-string reference rejection (`400 VPS_INVALID_PARAM`), `200 OK` success responses, and `mapErrorToHttp` mapping for `400`/`401`/`404`/`409`.
 - [x] **TASK-016-09**: Add provider unit tests for `deleteCodespaces` in `tests/codespaces-rpc-provider.test.js`:
   - Target validation (`400 CODESPACES_INVALID_TARGET`), reserved `"first"`/`"all"` behavior, and missing `credentialRef` (`401 CODESPACES_NO_CREDENTIAL`).
   - `named` mode: `getCodespace` with `{ nocache: true }`, `404 CODESPACES_NOT_FOUND`, `409 CODESPACES_NOT_INACTIVE` for active GitHub states and active local `sessions` rows, deletion + `STOPPED` → `'TERMINATED'` reconciliation + `status-cache` invalidation, and `session-sync` warning fallback (`deleted: true`).
   - `first` mode: empty account (`deleted: false`, `reason: 'NO_CODESPACES'`), `codespaces[0]` active `409` without falling through to `codespaces[1]`, and `codespaces[0]` inactive deletion + reconciliation + cache invalidation.
-  - `all` mode: empty `vps` table, multi-VPS sweep with active/non-stopped/session-active skipping, `STOPPED` → `'TERMINATED'` reconciliation, conditional `status-cache` invalidation, `ok`/`partial`/`failed` status and `summary` invariants, and per-VPS error isolation.
+  - `all` mode: empty `vps` table, scoped single-credential sweep (including `404 VPS_NOT_FOUND`), multi-VPS sweep with active/non-stopped/session-active skipping, `STOPPED` → `'TERMINATED'` reconciliation, conditional `status-cache` invalidation, `ok`/`partial`/`failed` status and `summary` invariants, and per-VPS error isolation.
   - Token redaction across `error.message`, `error.details` (upstream diagnostic text), `warnings`, and batch `errors`.
 
 ### Phase 4: Verification, HTTP Tests & Documentation

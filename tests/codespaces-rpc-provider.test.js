@@ -38,7 +38,8 @@ function loadProviderWithMocks({
     dbGet: [],
     dbRun: [],
     dbAll: [],
-    dbClientQuery: []
+    dbClientQuery: [],
+    loadCredentialByRef: []
   };
 
   const dbPath = require.resolve('../src/db/db');
@@ -101,6 +102,7 @@ function loadProviderWithMocks({
 
   stubModule(dbLoaderPath, {
     loadCredentialByRef: async (provider, ref) => {
+      calls.loadCredentialByRef.push({ provider, ref });
       if (dbError) throw dbError;
       return {
         ...(typeof dbCredential === 'function'
@@ -901,6 +903,52 @@ test('deleteCodespaces all returns zeroed summary for empty VPS table', async ()
   assert.strictEqual(result.target, 'all');
   assert.strictEqual(result.summary.vpsProcessed, 0);
   assert.deepStrictEqual(result.results, []);
+});
+
+test('deleteCodespaces all scopes to a registered credential when credentialRef is supplied', async () => {
+  const { provider, calls } = loadProviderWithMocks({
+    dbAllResult: [{ name: 'selected-ref' }],
+    listCodespacesResult: [{ name: 'selected-stopped-vm', state: 'Shutdown' }],
+    dbGetResult: null
+  });
+
+  const result = await provider.deleteCodespaces({
+    target: 'all',
+    credentialRef: ' selected-ref '
+  });
+
+  assert.strictEqual(result.summary.vpsProcessed, 1);
+  assert.deepStrictEqual(calls.dbAll[0].params, ['selected-ref']);
+  assert.match(calls.dbAll[0].query, /provider = 'codespaces' AND name = \?/);
+  assert.deepStrictEqual(calls.loadCredentialByRef, [{
+    provider: 'codespaces',
+    ref: 'selected-ref'
+  }]);
+
+  const { provider: missingProvider, calls: missingCalls } = loadProviderWithMocks({
+    dbAllResult: []
+  });
+  await assert.rejects(
+    () => missingProvider.deleteCodespaces({
+      target: 'all',
+      credentialRef: 'not-registered'
+    }),
+    (error) => {
+      assert.strictEqual(error.code, 'VPS_NOT_FOUND');
+      assert.strictEqual(error.statusCode, 404);
+      return true;
+    }
+  );
+  assert.strictEqual(missingCalls.listCodespaces.length, 0);
+
+  await assert.rejects(
+    () => provider.deleteCodespaces({ target: 'all', credentialRef: 42 }),
+    (error) => {
+      assert.strictEqual(error.code, 'VPS_INVALID_PARAM');
+      assert.strictEqual(error.statusCode, 400);
+      return true;
+    }
+  );
 });
 
 test('deleteCodespaces all isolates VPS errors and invalidates cache once per changed credential', async () => {

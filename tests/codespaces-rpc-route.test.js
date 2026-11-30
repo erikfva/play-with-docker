@@ -344,6 +344,19 @@ test('POST /api/v1/rpc/delete validates provider and forwards credentials and ta
   assert.strictEqual(allRes.status, 200);
   assert.strictEqual(receivedOptions.credentialRef, null);
   assert.strictEqual(receivedOptions.target, 'all');
+
+  const scopedAllRes = await requestApp(app, 'POST', '/api/v1/rpc/delete', {
+    headers: { 'x-codespaces-credentials': ' scoped-ref ' },
+    body: { provider: 'codespaces', target: 'all' }
+  });
+  assert.strictEqual(scopedAllRes.status, 200);
+  assert.strictEqual(receivedOptions.credentialRef, 'scoped-ref');
+
+  const invalidRefRes = await requestApp(app, 'POST', '/api/v1/rpc/delete', {
+    body: { provider: 'codespaces', target: 'all', credentialRef: 42 }
+  });
+  assert.strictEqual(invalidRefRes.status, 400);
+  assert.strictEqual(invalidRefRes.body.code, 'VPS_INVALID_PARAM');
 });
 
 test('POST /api/v1/rpc/delete maps provider errors to their specified HTTP statuses', async () => {

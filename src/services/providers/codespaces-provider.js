@@ -1198,7 +1198,7 @@ class CodespacesProvider extends BaseProvider {
   async deleteCodespaces(options = {}) {
     const parsed = parseDeleteTarget(options.target);
     if (parsed.mode === 'all') {
-      return this._deleteAllStoppedCodespaces();
+      return this._deleteAllStoppedCodespaces(options.credentialRef);
     }
 
     if (!options.credentialRef || typeof options.credentialRef !== 'string' ||
@@ -1318,13 +1318,30 @@ class CodespacesProvider extends BaseProvider {
     }
   }
 
-  async _deleteAllStoppedCodespaces() {
+  async _deleteAllStoppedCodespaces(credentialRef) {
+    if (credentialRef !== undefined && credentialRef !== null &&
+        typeof credentialRef !== 'string') {
+      throw new ProviderError('Invalid Codespaces credential reference', {
+        code: 'VPS_INVALID_PARAM',
+        statusCode: 400
+      });
+    }
+
+    const normalizedCredentialRef = credentialRef?.trim() || null;
     const rows = await db.all(
       `SELECT name
        FROM vps
-       WHERE provider = 'codespaces'
-       ORDER BY createdat ASC, id ASC`
+       WHERE provider = 'codespaces'${normalizedCredentialRef ? ' AND name = ?' : ''}
+       ORDER BY createdat ASC, id ASC`,
+      normalizedCredentialRef ? [normalizedCredentialRef] : []
     );
+
+    if (normalizedCredentialRef && (!rows || rows.length === 0)) {
+      throw new ProviderError('Codespaces credential reference was not found', {
+        code: 'VPS_NOT_FOUND',
+        statusCode: 404
+      });
+    }
 
     if (!rows || rows.length === 0) {
       return {

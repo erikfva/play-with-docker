@@ -24,6 +24,17 @@ X-Codespaces-Credentials: {{codespacesCredentialRef}}
   "target": "first"
 }
 
+### Sweep one registered Codespaces credential
+POST {{baseUrl}}/rpc/delete
+Content-Type: application/json
+X-Server-Token: {{serverToken}}
+X-Codespaces-Credentials: {{codespacesCredentialRef}}
+
+{
+  "provider": "codespaces",
+  "target": "all"
+}
+
 ### Sweep all registered Codespaces credentials
 POST {{baseUrl}}/rpc/delete
 Content-Type: application/json

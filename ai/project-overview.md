@@ -279,7 +279,7 @@ Implemented in `src/routes/codespaces-rpc.js` and `CodespacesProvider.ensureCode
 - **Supported actions**: `ensure` (`POST /api/v1/rpc/ensure`), `list` (`POST /api/v1/rpc/list`), and `delete` (`POST /api/v1/rpc/delete`).
 - `list` (`POST /api/v1/rpc/list`) queries the live GitHub account for one DB-registered Codespaces credential and returns a normalized, read-only `codespaces` array. It never mutates a Codespace or `sessions` row.
 - `delete` (`POST /api/v1/rpc/delete`) accepts a named Codespace, `first`, or `all`; it deletes only stopped Codespaces and reconciles matching local `STOPPED` sessions to `TERMINATED`.
-- `first` inspects only the first Codespace returned by GitHub; it does not search for the first stopped one. `all` sweeps every registered Codespaces credential and needs no credential header.
+- `first` inspects only the first Codespace returned by GitHub; it does not search for the first stopped one. `all` sweeps every registered Codespaces credential when no credential reference is supplied, or scopes to that account when one is provided.
 - **Request body**: Requires `provider: "codespaces"`; currently supported provider is Codespaces.
 - **Flow**:
   1. Loads token strictly from the `vps` database table via `loadCredentialByRef('codespaces', credentialRef)`.

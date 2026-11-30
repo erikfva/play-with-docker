@@ -10,8 +10,8 @@
 ## User Story
 
 **As an** API client managing registered GitHub Codespaces credentials  
-**I want** to call `POST /api/v1/rpc/delete` with `provider: "codespaces"` and a `target` (`"<codespace-name>"`, `"first"`, or `"all"`)  
-**So that** I can safely delete a specific inactive Codespace, delete the first Codespace on a credential if inactive, or bulk-clean all stopped (inactive) Codespaces across every `codespaces` row in the `vps` registry without ever deleting an active Codespace.
+**I want** to call `POST /api/v1/rpc/delete` with `provider: "codespaces"` and a `target` (`"<codespace-name>"`, `"first"`, or `"all"`), optionally scoping `"all"` by providing `X-Codespaces-Credentials` (or `credentialRef`)
+**So that** I can safely delete a specific inactive Codespace, delete the first Codespace on a credential if inactive, or clean all stopped (inactive) Codespaces (either across all `codespaces` rows in the `vps` registry or scoped strictly to a single credential when specified) without ever deleting an active Codespace.
 
 ## Background
 
@@ -55,10 +55,12 @@
 3. If the list is empty (`[]`), it returns `200 OK` with `deleted: false`, `reason: "NO_CODESPACES"`, and `codespace: null`.
 4. Otherwise it inspects `items[0]` (`firstSpace`). If `firstSpace` is not inactive, it refuses deletion with `409 CODESPACES_NOT_INACTIVE` (without falling through to `items[1]`). If `firstSpace` is inactive, it calls `githubClient.deleteCodespace(token, firstSpace.name)`, marks any matching local `STOPPED` `sessions` row `'TERMINATED'`, invalidates `status-cache.js`, and returns `200 OK` with `deleted: true` and `codespace: formatCodespaceMetadata(firstSpace)`.
 
-### 3. Delete all stopped (inactive) Codespaces across all `codespaces` VPS rows (`target: "all"`)
+### 3. Delete all stopped (inactive) Codespaces across all `codespaces` VPS rows, or scoped to a single credential (`target: "all"`)
 
-1. Client sends `POST {{baseUrl}}/rpc/delete` with `X-Server-Token: {{serverToken}}` and `{ "provider": "codespaces", "target": "all" }` (`X-Codespaces-Credentials` / `credentialRef` is optional and ignored in `all` mode).
-2. `CodespacesProvider` queries PostgreSQL for all rows in `vps` where `provider = 'codespaces'`.
+1. Client sends `POST {{baseUrl}}/rpc/delete` with `X-Server-Token: {{serverToken}}` and `{ "provider": "codespaces", "target": "all" }`:
+   - If `X-Codespaces-Credentials` (or `credentialRef`) is provided: the operation scopes strictly to that single specified credential row in `vps` (`WHERE provider = 'codespaces' AND name = ?`). If the credential is not registered in `vps`, it fails with `404 VPS_NOT_FOUND`.
+   - If `X-Codespaces-Credentials` (or `credentialRef`) is omitted: the sweep queries PostgreSQL for all rows in `vps` where `provider = 'codespaces'`.
+2. `CodespacesProvider` queries PostgreSQL for the target rows in `vps`.
 3. Using bounded concurrency (e.g. `mapWithConcurrency(..., 4, ...)` from [src/utils/async-helpers.js](file:///config/workspace/play-with-docker/src/utils/async-helpers.js)), for each `vps` row it loads the credential via `loadCredentialByRef('codespaces', row.name)`, acquires `withCredentialLock`, and calls `githubClient.listCodespaces(token)`.
 4. Only Codespaces verified as inactive (`mapState(space.state) === 'STOPPED'` and not backing an active non-stopped `sessions` row) are deleted via `githubClient.deleteCodespace(token, space.name)` (and any matching local `STOPPED` `sessions` row is marked `'TERMINATED'`); active Codespaces are skipped and reported in `skipped`.
 5. For every `vps` row where at least one Codespace was deleted, `status-cache.js` is invalidated for `('codespaces', row.credentialFingerprint)`.
@@ -70,7 +72,7 @@
 - Implement `CodespacesProvider.deleteCodespaces(options)` in [src/services/providers/codespaces-provider.js](file:///config/workspace/play-with-docker/src/services/providers/codespaces-provider.js) supporting all three `target` modes:
   - named Codespace (`"<codespace-name>"`),
   - `"first"` (the first Codespace returned by GitHub for the specified credential), and
-  - `"all"` (every stopped/inactive Codespace across every `vps` row where `provider = 'codespaces'`).
+  - `"all"` (every stopped/inactive Codespace across every `vps` row where `provider = 'codespaces'`, or scoped strictly to a single credential account if `X-Codespaces-Credentials` / `credentialRef` is provided).
 - Enforce the inactive-only safety guard across **all three** `target` modes so running, starting, pending, or stopping Codespaces are never deleted.
 - Resolve all credentials strictly from the `vps` database table via `loadCredentialByRef('codespaces', name)` (no fallback to filesystem, S3, or `process.env.GH_TOKEN`).
 - Acquire `withCredentialLock` per credential before inspecting and deleting Codespaces, reconcile any local `STOPPED` `sessions` row for the deleted `providerSessionId` to `'TERMINATED'` (matching `codespaces` terminal-retention semantics in `src/routes/sessions.js`), and invalidate `status-cache.js` (`invalidateCache(cacheKey('codespaces', credentialFingerprint))`) whenever a Codespace is deleted.
@@ -98,7 +100,7 @@
   3. Missing or non-`'codespaces'` `req.body?.provider` fails with `400 CODESPACES_INVALID_PROVIDER` before credential lookup.
 - Credential extraction for `delete`:
   - Extract optional `credentialRef` via `getCodespacesCredentialRef(req)` (preferring `x-codespaces-credentials` header, then `req.body.credentialRef`).
-  - Do **not** reject a missing `credentialRef` at the route level before inspecting `target`, because `target: "all"` operates across all `codespaces` rows in `vps` and does not require a caller-supplied `credentialRef`.
+  - Do **not** reject a missing `credentialRef` at the route level before inspecting `target`, because `target: "all"` can operate across all `codespaces` rows in `vps` when `credentialRef` is omitted.
   - Forward `{ ...(req.body || {}), credentialRef }` to `provider.deleteCodespaces(payload)` and respond with `200 OK`:
     `{ action: 'delete', provider: 'codespaces', ...result }`.
 - Forward all thrown errors through `mapErrorToHttp(res, error, 'Codespaces RPC action failed')`.
@@ -114,10 +116,13 @@
     - Else: mode is **`named`**, and `trimmedTarget` must match `/^[a-zA-Z0-9_-]+$/` with length `<= 128` (rejecting slashes, spaces, `..`, query strings, or control characters with `400 CODESPACES_INVALID_TARGET`). Because `"first"` and `"all"` are reserved selectors, a Codespace literally named `"first"` or `"all"` cannot be addressed as a `named` target via this endpoint.
 - Conditional `credentialRef` validation:
   - When mode is **`named`** or **`first`**, `credentialRef` must be a non-empty string (`401 CODESPACES_NO_CREDENTIAL` if missing/blank).
-  - When mode is **`all`**, `credentialRef` is **not required** (if supplied in headers or body, it is ignored so existing HTTP templates with `X-Codespaces-Credentials` still work when `target` is `"all"`).
+  - When mode is **`all`**, `credentialRef` is **optional**:
+    - If provided (`X-Codespaces-Credentials` header or body `credentialRef`), deletion is scoped strictly to that single specified credential account. If the credential is not registered in `vps`, it throws `ProviderError` (`404 VPS_NOT_FOUND`).
+    - If omitted / null / blank, deletion sweeps across every `vps` row where `provider = 'codespaces'`.
+    - A non-string `credentialRef` is rejected with `400 VPS_INVALID_PARAM`; malformed input must not broaden a scoped deletion into an account-wide sweep.
 - Strict DB-only credential resolution:
   - Single-credential modes (`named`, `first`) call `loadCredentialByRef('codespaces', credentialRef.trim())` (`404 VPS_NOT_FOUND` if missing; `400 VPS_CONTENT_INVALID` / `400 CODESPACES_NO_CREDENTIAL` if malformed).
-  - `all` mode selects only `name` from matching `vps` rows (ordered by `createdat`, then `id`) and resolves each row's token and fingerprint via `loadCredentialByRef('codespaces', row.name)`.
+  - `all` mode selects only `name` from matching `vps` rows (`WHERE provider = 'codespaces'`, and `AND name = ?` if `credentialRef` is provided; ordered by `createdat`, then `id`) and resolves each row's token and fingerprint via `loadCredentialByRef('codespaces', row.name)`.
   - Never fall back to filesystem (`credentials-loader.js`), S3, or `process.env.GH_TOKEN` / `process.env.GITHUB_TOKEN`.
   - Never expose `credentialcontent` or GitHub tokens in API responses, error details, or logs.
 
@@ -160,8 +165,9 @@ A Codespace is eligible for deletion **only** when **both** of the following che
   - Verify inactivity of `items[0]` per FR-3. If active, throw `ProviderError` (`409 CODESPACES_NOT_INACTIVE`) with `details: { target: 'first', name: items[0].name, state: items[0].state, status: mapState(items[0].state), reason }`.
   - If inactive, call `githubClient.deleteCodespace(token, items[0].name)`, then attempt to reconcile any matching local `STOPPED` `sessions` rows to `'TERMINATED'`. If reconciliation fails after GitHub deletion succeeds, log a warning with the error message passed through `redactTokensFromMessage`, and still return `200 OK` with `deleted: true`, `codespace: formatCodespaceMetadata(items[0])`, and a `warnings` array containing `{ scope: 'session-sync', code, message }`. If reconciliation succeeds, return `warnings: []`. In either case, invalidate `status-cache.js` for `('codespaces', credentialFingerprint)`; the remote deletion remains successful and is not retried or rolled back.
 - **Mode `all` (`target = "all"`)**:
-  - Query all `vps` rows with `provider = 'codespaces'`. If none exist, return `200 OK` with zeroed `summary` and `results: []`.
-  - Process rows with bounded concurrency (`mapWithConcurrency(rows, 4, ...)`), acquiring `withCredentialLock` per row.
+  - If `credentialRef` is provided, query `SELECT name FROM vps WHERE provider = 'codespaces' AND name = ? ORDER BY createdat ASC, id ASC`. If no row matches, throw `ProviderError` (`404 VPS_NOT_FOUND`).
+  - If `credentialRef` is omitted, query all `vps` rows with `provider = 'codespaces'` (`SELECT name FROM vps WHERE provider = 'codespaces' ORDER BY createdat ASC, id ASC`). If none exist, return `200 OK` with zeroed `summary` and `results: []`.
+  - Process matched row(s) with bounded concurrency (`mapWithConcurrency(rows, 4, ...)`), acquiring `withCredentialLock` per row.
   - For each row, initialize `{ credentialRef: row.name, status: 'ok', deleted: [], skipped: [], errors: [] }`:
     - Load token via `loadCredentialByRef('codespaces', row.name)` and fetch `githubClient.listCodespaces(token)`.
     - If loading credentials, acquiring the lock, or calling `listCodespaces` throws (e.g., `401 CODESPACES_TOKEN_INVALID`, `403 CODESPACES_ACCOUNT_SUSPENDED`, `429 CODESPACES_RATE_LIMIT_EXCEEDED`, `400 VPS_CONTENT_INVALID`), push `{ scope: 'vps', name: null, code, message: redactTokensFromMessage(err.message) }` into `errors` and set `status: 'failed'` (no Codespaces inspected for this row).
@@ -197,7 +203,10 @@ A Codespace is eligible for deletion **only** when **both** of the following che
 3. `POST /api/v1/rpc/delete` requires `provider: "codespaces"`; missing or unsupported `provider` returns `400 CODESPACES_INVALID_PROVIDER` before credential lookup.
 4. Missing, non-string, blank, or invalidly formatted `target` returns `400 CODESPACES_INVALID_TARGET` before credential lookup or GitHub API calls; `"first"` and `"all"` are strictly reserved selector keywords.
 5. When `target` is a Codespace name or `"first"`, `X-Codespaces-Credentials` or body `credentialRef` is required (`401 CODESPACES_NO_CREDENTIAL` if missing/blank; `404 VPS_NOT_FOUND` if unregistered in `vps`).
-6. When `target` is `"all"`, `X-Codespaces-Credentials` / `credentialRef` is optional (and ignored if provided); the endpoint iterates over every `vps` row where `provider = 'codespaces'`.
+6. When `target` is `"all"`:
+   - `X-Codespaces-Credentials` / `credentialRef` is optional.
+   - If provided, the endpoint scopes deletion strictly to that specific credential account (returning `404 VPS_NOT_FOUND` if the credential is not registered in `vps`).
+   - If omitted, the endpoint iterates over every `vps` row where `provider = 'codespaces'`.
 7. For `target: "<codespace-name>"`:
    - Inspects live uncached state (`getCodespace(..., { nocache: true })`).
    - Returns `404 CODESPACES_NOT_FOUND` if the Codespace does not exist.
@@ -209,8 +218,8 @@ A Codespace is eligible for deletion **only** when **both** of the following che
    - Inspects `codespaces[0]`: returns `409 CODESPACES_NOT_INACTIVE` without deleting if `codespaces[0]` is active (and never skips to `codespaces[1]`).
    - Deletes `codespaces[0]`, reconciles any matching local `STOPPED` `sessions` row to `'TERMINATED'`, invalidates `status-cache.js`, and returns `200 OK` (`deleted: true`, `warnings: []`, or a redacted `session-sync` warning if local reconciliation fails) when `codespaces[0]` is inactive.
 9. For `target: "all"`:
-   - Queries all `vps` rows with `provider = 'codespaces'`.
-   - Deletes every stopped (inactive) Codespace across all those VPS rows, marks matching local `STOPPED` `sessions` rows `'TERMINATED'`, skips all active Codespaces, invalidates `status-cache.js` for modified credentials, isolates per-VPS/per-Codespace errors with token redaction, and returns `200 OK` with deterministic per-VPS `status` (`'ok' | 'partial' | 'failed'`) and `summary` counts (`vpsSucceeded + vpsPartial + vpsFailed === vpsProcessed`).
+   - Queries `vps` for `provider = 'codespaces'` (scoped by `name = ?` when `credentialRef` is provided, or all rows when omitted).
+   - Deletes every stopped (inactive) Codespace across all targeted VPS rows, marks matching local `STOPPED` `sessions` rows `'TERMINATED'`, skips all active Codespaces, invalidates `status-cache.js` for modified credentials, isolates per-VPS/per-Codespace errors with token redaction, and returns `200 OK` with deterministic per-VPS `status` (`'ok' | 'partial' | 'failed'`) and `summary` counts (`vpsSucceeded + vpsPartial + vpsFailed === vpsProcessed`).
 10. Credential resolution is strictly DB-only (`loadCredentialByRef` / `vps` table) with no fallback to files, S3, or `process.env.GH_TOKEN`, and all existing `/api/v1/rpc/ensure`, `/api/v1/rpc/list`, `/api/v1/sessions`, and `BaseProvider` behaviors remain unchanged.
 
 ## API Contract Proposal
@@ -242,7 +251,7 @@ X-Codespaces-Credentials: <codespacesCredentialRef>   # Required for named targe
 }
 ```
 
-**All stopped Codespaces across all `codespaces` VPS rows:**
+**All stopped Codespaces across all `codespaces` VPS rows (or scoped by credential header/field):**
 ```json
 {
   "provider": "codespaces",
@@ -252,7 +261,7 @@ X-Codespaces-Credentials: <codespacesCredentialRef>   # Required for named targe
 
 - `provider`: required, must be `"codespaces"`.
 - `target`: required non-empty string — `"first"`, `"all"`, or a Codespace name (`[a-zA-Z0-9_-]+`, max 128 chars, excluding the reserved keywords `"first"` and `"all"`).
-- `credentialRef`: accepted via `X-Codespaces-Credentials` header or `req.body.credentialRef` (header takes precedence). Required for named targets and `"first"`; optional/ignored for `"all"`.
+- `credentialRef`: accepted via `X-Codespaces-Credentials` header or `req.body.credentialRef` (header takes precedence). Required for named targets and `"first"`; optional for `"all"` (when provided for `"all"`, scopes deletion strictly to that credential's account).
 
 ### Success Responses (`200 OK`)
 
@@ -368,6 +377,7 @@ Each entry in `results[].errors` has the shape `{ "scope": "vps" | "codespace" |
 | Missing/unsupported `provider` | `400` | `CODESPACES_INVALID_PROVIDER` |
 | Missing/blank/invalid `target` | `400` | `CODESPACES_INVALID_TARGET` |
 | Missing/blank `credentialRef` (for named or `"first"`) | `401` | `CODESPACES_NO_CREDENTIAL` |
+| Non-string `credentialRef` | `400` | `VPS_INVALID_PARAM` |
 | Malformed credential content stored in `vps` | `400` | `VPS_CONTENT_INVALID` / `CODESPACES_NO_CREDENTIAL` |
 | Unregistered credential in `vps` | `404` | `VPS_NOT_FOUND` |
 | Named Codespace not found on GitHub | `404` | `CODESPACES_NOT_FOUND` |
