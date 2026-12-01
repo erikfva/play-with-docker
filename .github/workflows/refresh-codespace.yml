@@ -1,47 +1,56 @@
 name: Refresh Codespace VMs
 
-# Runs scripts/refresh-codespace-http.js for each GitHub credential in the S3
-# bucket, cycling each account's codespace (delete old → create new → stop).
+# Runs scripts/refresh-codespace-rpc.js to refresh a single Codespace VM via the
+# orchestrator's RPC API. Two steps are orchestrated against the backend:
 #
-# No browser or Playwright required — uses direct HTTP requests to GitHub's
-# Web UI (~10s per account vs ~70s for browser automation).
+#   1. POST /api/v1/rpc/delete  (target: "all", scoped to credential-ref)
+#      Deletes all stopped (inactive) codespaces on the account.
+#   2. POST /api/v1/rpc/ensure
+#      Creates a new codespace if none exists, or returns the existing one.
+#
+# No browser, Playwright, or S3 cookie files required — the orchestrator
+# resolves the GitHub token server-side from the vps database table.
 #
 # Required repo secrets:
-#   S3_ACCESS_KEY_ID       iDrive E2 access key
-#   S3_SECRET_ACCESS_KEY   iDrive E2 secret key
-#   S3_ENDPOINT            e.g. https://s3.us-southeast-1.idrivee2.com
-#   S3_REGION              e.g. us-southeast-1
-#   S3_BUCKET              e.g. play-with-docker
+#   SERVER_TOKEN           orchestrator API token
+#   PWD_API_URL            orchestrator base URL (or scheduled url|cron;... list)
 
 on:
   workflow_dispatch:
     inputs:
-      name:
-        description: 'Account folder name to refresh (e.g. vm-manager232-santi). Required.'
+      credential-ref:
+        description: 'VPS credential name registered in the backend (e.g. vm-manager234). Required.'
         type: string
         required: true
-      keep-existing:
-        description: 'Skip deletion — only create a new codespace and stop it'
+      machine:
+        description: 'Machine type for ensure (default: basicLinux32gb)'
+        type: choice
+        required: false
+        default: basicLinux32gb
+        options:
+          - basicLinux32gb
+          - standardLinux32gb
+          - premiumLinux
+          - largePremiumLinux
+          - xLargePremiumLinux
+          - 2xLargePremiumLinux
+      repository:
+        description: 'Repository for ensure (owner/repo, default: server CODESPACES_DEFAULT_REPOSITORY)'
+        type: string
+        required: false
+        default: ''
+      skip-delete:
+        description: 'Skip the delete step — only run ensure'
         type: boolean
         required: false
         default: false
-      provision-timeout:
-        description: 'Max seconds to wait for the codespace to become active before stopping (0 to skip)'
-        type: string
-        required: false
-        default: '300'
-      poll-interval:
-        description: 'Polling interval in seconds for the provision wait'
-        type: string
-        required: false
-        default: '10'
-      debug:
-        description: 'Save HTML responses to /tmp/cs-http-debug-*.html'
+      skip-ensure:
+        description: 'Skip the ensure step — only run delete'
         type: boolean
         required: false
         default: false
       dry-run:
-        description: 'List matched credentials without running the refresh'
+        description: 'Print what would be done without calling the API'
         type: boolean
         required: false
         default: false
@@ -54,7 +63,11 @@ jobs:
   refresh-codespace:
     name: Refresh Codespace VMs
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 15
+
+    env:
+      SERVER_TOKEN: ${{ secrets.SERVER_TOKEN }}
+      PWD_API_URL: ${{ secrets.PWD_API_URL }}
 
     steps:
       - name: Check out repository
@@ -69,72 +82,46 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Download GitHub credential files from S3
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: ${{ secrets.S3_REGION }}
-          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
-          S3_BUCKET: ${{ secrets.S3_BUCKET }}
-        run: |
-          set -euo pipefail
-          mkdir -p ./github-credentials
-          aws configure set default.s3.addressing_style path
-          aws s3 sync --endpoint-url "$S3_ENDPOINT" --no-progress \
-            "s3://${S3_BUCKET}/github/" ./github-credentials/
-          count=$(find ./github-credentials -name 'github.json' | wc -l | tr -d ' ')
-          echo "Downloaded credentials for $count account(s)."
-          ls -1 ./github-credentials || true
-
-      - name: Refresh codespaces
+      - name: Refresh codespace via RPC
         run: |
           set -euo pipefail
 
-          NAME="${INPUT_NAME:-}"
-          KEEP_EXISTING="${INPUT_KEEP_EXISTING:-false}"
-          PROVISION_TIMEOUT="${INPUT_PROVISION_TIMEOUT:-300}"
-          POLL_INTERVAL="${INPUT_POLL_INTERVAL:-10}"
-          DEBUG="${INPUT_DEBUG:-false}"
+          CREDENTIAL_REF="${INPUT_CREDENTIAL_REF:-}"
+          MACHINE="${INPUT_MACHINE:-basicLinux32gb}"
+          REPOSITORY="${INPUT_REPOSITORY:-}"
+          SKIP_DELETE="${INPUT_SKIP_DELETE:-false}"
+          SKIP_ENSURE="${INPUT_SKIP_ENSURE:-false}"
           DRY_RUN="${INPUT_DRY_RUN:-false}"
 
-          if [ -z "$NAME" ]; then
-            echo "ERROR: --name is required. Provide an account folder name (e.g. vm-manager232-santi)."
+          if [ -z "$CREDENTIAL_REF" ]; then
+            echo "ERROR: --credential-ref is required."
             exit 1
           fi
 
-          CRED_FILE="./github-credentials/${NAME}/github.json"
-          if [ ! -f "$CRED_FILE" ]; then
-            echo "ERROR: Credential file not found: $CRED_FILE"
-            echo "Available accounts:"
-            ls -1 ./github-credentials/ || true
+          if [ -z "$SERVER_TOKEN" ]; then
+            echo "ERROR: SERVER_TOKEN secret is not set."
             exit 1
           fi
 
-          # Build passthrough args (must init as array — scalar "" would pass an empty arg).
-          EXTRA_ARGS=()
-          [ "$KEEP_EXISTING" = "true" ] && EXTRA_ARGS+=(--keep-existing)
-          [ -n "$PROVISION_TIMEOUT" ] && EXTRA_ARGS+=(--provision-timeout "$PROVISION_TIMEOUT")
-          [ -n "$POLL_INTERVAL" ] && EXTRA_ARGS+=(--poll-interval "$POLL_INTERVAL")
-          [ "$DEBUG" = "true" ] && EXTRA_ARGS+=(--debug)
+          ARGS=(--credential-ref "$CREDENTIAL_REF")
+          ARGS+=(--machine "$MACHINE")
+          [ -n "$REPOSITORY" ] && ARGS+=(--repository "$REPOSITORY")
+          [ "$SKIP_DELETE" = "true" ] && ARGS+=(--skip-delete)
+          [ "$SKIP_ENSURE" = "true" ] && ARGS+=(--skip-ensure)
+          [ "$DRY_RUN" = "true" ] && ARGS+=(--dry-run)
 
-          echo "Account:    $NAME"
-          echo "Credential: $CRED_FILE"
-          echo "Args:       ${EXTRA_ARGS[*]}"
+          echo "Credential: $CREDENTIAL_REF"
+          echo "Machine:    $MACHINE"
+          echo "Repository: ${REPOSITORY:-<server default>}"
+          echo "Args:       ${ARGS[*]}"
           echo "──────────────────────────────────────────"
 
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "[dry-run] would run: node scripts/refresh-codespace-http.js --credentials $CRED_FILE ${EXTRA_ARGS[*]}"
-            exit 0
-          fi
-
-          node scripts/refresh-codespace-http.js \
-            --credentials "$CRED_FILE" \
-            "${EXTRA_ARGS[@]}"
+          node scripts/refresh-codespace-rpc.js "${ARGS[@]}"
         shell: bash
         env:
-          INPUT_NAME: ${{ inputs.name }}
-          INPUT_KEEP_EXISTING: ${{ inputs.keep-existing }}
-          INPUT_PROVISION_TIMEOUT: ${{ inputs.provision-timeout }}
-          INPUT_POLL_INTERVAL: ${{ inputs.poll-interval }}
-          INPUT_DEBUG: ${{ inputs.debug }}
+          INPUT_CREDENTIAL_REF: ${{ inputs.credential-ref }}
+          INPUT_MACHINE: ${{ inputs.machine }}
+          INPUT_REPOSITORY: ${{ inputs.repository }}
+          INPUT_SKIP_DELETE: ${{ inputs.skip-delete }}
+          INPUT_SKIP_ENSURE: ${{ inputs.skip-ensure }}
           INPUT_DRY_RUN: ${{ inputs.dry-run }}
