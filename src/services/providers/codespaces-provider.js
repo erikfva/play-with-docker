@@ -1075,7 +1075,11 @@ class CodespacesProvider extends BaseProvider {
           }
         }
 
-        const stopDeadline = Date.now() + 15_000;
+        // GitHub stops Codespaces asynchronously. Give the stop operation the
+        // same bounded window used for Codespaces boot, and never proceed to
+        // deletion unless GitHub confirms that the VM is inactive.
+        const stopDeadline = Date.now() + BOOT_TIMEOUT_MS;
+        let confirmedStopped = false;
         while (Date.now() < stopDeadline) {
           try {
             const live = await githubClient.getCodespace(
@@ -1084,12 +1088,14 @@ class CodespacesProvider extends BaseProvider {
               { nocache: true }
             );
             if (mapState(live.state) === 'STOPPED' || live.state === 'Deleted') {
+              confirmedStopped = true;
               break;
             }
           } catch (pollError) {
             if (pollError?.code === 'CODESPACES_NOT_FOUND' ||
                 pollError?.statusCode === 404 ||
                 isNotFoundError(pollError)) {
+              confirmedStopped = true;
               break;
             }
             throw this.translateError(
@@ -1098,6 +1104,16 @@ class CodespacesProvider extends BaseProvider {
             );
           }
           await sleep(POLL_INTERVAL_MS);
+        }
+
+        if (!confirmedStopped) {
+          throw new ProviderError(
+            'Codespace did not stop within the shutdown timeout; retry termination shortly',
+            {
+              code: 'CODESPACES_STOP_TIMEOUT',
+              statusCode: 504
+            }
+          );
         }
 
         await this._deleteNamedCodespaceWithLoadedCredential({
