@@ -1122,10 +1122,37 @@ class CodespacesProvider extends BaseProvider {
           credentialFingerprint,
           target: providerSessionId,
           excludedSessionId: getRowValue(sessionRow, 'id'),
-          queryClient
+          queryClient,
+          onDeleteStarted: () => this.refreshRegisteredCredentialStatus(credentialRef)
         });
       }
     );
+  }
+
+  /**
+   * Refresh the registered VPS status using the same service as
+   * POST /api/v1/vps/:id/status/refresh. This is invoked alongside the remote
+   * Codespaces delete request, so teardown does not make an HTTP call back into
+   * this server or wait for a second client request.
+   */
+  async refreshRegisteredCredentialStatus(credentialRef) {
+    try {
+      const vpsRow = await db.get(
+        `SELECT id FROM vps WHERE provider = 'codespaces' AND name = ?`,
+        [credentialRef]
+      );
+      if (!vpsRow?.id) return;
+
+      const { refreshVpsStatus } = require('../vps-status-service');
+      await refreshVpsStatus(vpsRow.id, { force: true });
+    } catch (error) {
+      // Status refresh is best-effort and must not convert a successful remote
+      // deletion into a failed termination. The service never logs credential
+      // content; redact any upstream token-like text defensively here too.
+      console.warn(
+        `[Codespaces] VPS status refresh failed after delete started: ${redactTokensFromMessage(error?.message)}`
+      );
+    }
   }
 
   /**
@@ -1223,9 +1250,18 @@ class CodespacesProvider extends BaseProvider {
     space,
     credentialFingerprint,
     invalidate = true,
-    queryClient
+    queryClient,
+    onDeleteStarted
   ) {
-    await githubClient.deleteCodespace(token, space.name);
+    const refreshPromise = onDeleteStarted
+      ? Promise.resolve().then(onDeleteStarted)
+      : null;
+    // Invoke the GitHub delete immediately while the status service refreshes
+    // the same registered VPS record in parallel.
+    await Promise.all([
+      githubClient.deleteCodespace(token, space.name),
+      refreshPromise
+    ].filter(Boolean));
     if (invalidate && credentialFingerprint) {
       invalidateCache(cacheKey('codespaces', credentialFingerprint));
     }
@@ -1279,7 +1315,8 @@ class CodespacesProvider extends BaseProvider {
     credentialFingerprint,
     target,
     excludedSessionId,
-    queryClient
+    queryClient,
+    onDeleteStarted
   }) {
     let space;
     try {
@@ -1287,6 +1324,7 @@ class CodespacesProvider extends BaseProvider {
     } catch (error) {
       if (error?.code === 'CODESPACES_NOT_FOUND' || error?.statusCode === 404 ||
           isNotFoundError(error)) {
+        if (onDeleteStarted) await onDeleteStarted();
         if (credentialFingerprint) {
           invalidateCache(cacheKey('codespaces', credentialFingerprint));
         }
@@ -1327,7 +1365,8 @@ class CodespacesProvider extends BaseProvider {
         space,
         credentialFingerprint,
         true,
-        queryClient
+        queryClient,
+        onDeleteStarted
       );
     return {
       credentialRef,

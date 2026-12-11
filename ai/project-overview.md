@@ -112,7 +112,7 @@ flowchart TD
   - **Wake stopped codespaces on create**: If the adopted codespace is `STOPPED`, the provider starts it and polls (3s interval, 90s boot timeout) until `Available`.
   - **VM initialization on create**: After adoption, a cleanup script (`docker system prune -af`, `docker volume prune -f`, `docker builder prune -af`, temp-file cleanup) runs in the VM. Only if it succeeds is the session reported `RUNNING`; failures surface as `CODESPACES_START_FAILED`.
   - **Command execution**: Auto-starts stopped codespaces (90s boot timeout) before running commands, with the 30s command timeout applied after boot. Commands run via `gh codespace ssh -c <name> -- <command>` with per-spawn `GH_TOKEN` isolation.
-  - **Termination = stop + delete**: `terminateSession` stops the codespace and invokes shared named deletion for the exact `providerSessionId`. After successful remote cleanup, the route deletes the local session row; on failure, the row remains for retry.
+  - **Termination = stop + delete**: `terminateSession` stops the codespace and invokes shared named deletion for the exact `providerSessionId`. It forces a refresh of the registered VPS status in parallel with the GitHub delete request. After successful remote cleanup, the route deletes the local session row; on failure, the row remains for retry.
   - **Token uniqueness**: One non-terminal session per credential fingerprint via a unique partial index. `STOPPED` sessions are covered by the index.
   - **Keep-alive**: Enabled by default; interval = `min(configured, idleTimeoutMinutes − 10)`, defaulting to 20 minutes. Strategy `gh-cli-command`. `runOnStart: false` (never fires immediately).
 
