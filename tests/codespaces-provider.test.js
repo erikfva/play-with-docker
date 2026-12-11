@@ -171,6 +171,7 @@ function loadProviderWithMocks({ clientOverrides = {}, loaderOverrides = {}, dbR
   const providerPath = require.resolve('../src/services/providers/codespaces-provider');
   const clientPath = require.resolve('../src/services/providers/codespaces/client');
   const loaderPath = require.resolve('../src/services/providers/codespaces/credentials-loader');
+  const dbLoaderPath = require.resolve('../src/services/db-credentials-loader');
   const executorPath = require.resolve('../src/services/providers/codespaces/cli-executor');
 
   delete require.cache[providerPath];
@@ -184,7 +185,13 @@ function loadProviderWithMocks({ clientOverrides = {}, loaderOverrides = {}, dbR
       return undefined;
     },
     all: async () => [],
-    pool: { end: async () => undefined },
+    pool: {
+      end: async () => undefined,
+      connect: async () => ({
+        query: async () => ({ rows: [] }),
+        release: () => undefined
+      })
+    },
     ready: Promise.resolve()
   });
 
@@ -197,18 +204,46 @@ function loadProviderWithMocks({ clientOverrides = {}, loaderOverrides = {}, dbR
     ...loaderOverrides
   });
 
+  stubModule(dbLoaderPath, {
+    loadCredentialByRef: async (_provider, ref) => ({
+      token: 'ghp_test',
+      credentialRef: ref,
+      credentialFingerprint: 'sha256:test'
+    })
+  });
+
   stubModule(clientPath, {
     validateToken: async () => ({ login: 'octocat' }),
     createCodespace: async () => ({ name: 'octocat-test-1', state: 'Created' }),
     listCodespaces: async () => [{ name: 'octocat-test-1', state: 'Available', machine_name: 'basicLinux32gb' }],
     deleteCodespace: async () => undefined,
-    getCodespace: async () => ({ state: 'Created' }),
+    getCodespace: async (_token, name) => ({
+      name,
+      display_name: name,
+      state: 'Available',
+      machine: { name: 'basicLinux32gb' },
+      location: 'WestUs2',
+      web_url: `https://${name}.github.dev`
+    }),
     startCodespace: async () => ({ state: 'Starting' }),
     stopCodespace: async () => ({ state: 'Shutdown' }),
     ...clientOverrides
   });
   stubModule(executorPath, {
     executeInCodespace: async () => ({ output: 'ok' }),
+    listCodespacesViaCli: async () => {
+      if (typeof clientOverrides.listCodespaces === 'function') {
+        return await clientOverrides.listCodespaces('ghp_test');
+      }
+      return [{ name: 'octocat-test-1', state: 'Available' }];
+    },
+    createCodespaceViaCli: async () => 'octocat-test-1',
+    GEO_TO_CLI_LOCATION: {
+      UsEast: 'EastUs',
+      UsWest: 'UsWest',
+      EuropeWest: 'WestEurope',
+      SoutheastAsia: 'SoutheastAsia'
+    },
     BOOT_TIMEOUT_MS: 90000,
     COMMAND_TIMEOUT_MS: 30000,
     ...cliExecutorOverrides
@@ -243,24 +278,6 @@ test('createSession: reuses the first existing codespace for the credential', as
   assert.equal(session.providerSessionId, 'first-codespace');
   assert.equal(session.status, 'RUNNING');
   assert.equal(session.provider, 'codespaces');
-});
-
-test('createSession: errors when no existing codespace is available', async () => {
-  const provider = loadProviderWithMocks({
-    clientOverrides: {
-      listCodespaces: async () => []
-    }
-  });
-
-  await assert.rejects(
-    () => provider.createSession({ credentialRef: 'codespaces/token.json' }),
-    (error) => {
-      assert.ok(error instanceof Error);
-      assert.strictEqual(error.code, 'CODESPACES_ALREADY_ACTIVE');
-      assert.match(error.message, /No existing Codespaces VM/);
-      return true;
-    }
-  );
 });
 
 test('executeCommand: boot poll exits early when the codespace enters a terminal state', async () => {

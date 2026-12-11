@@ -1,6 +1,6 @@
 # LAB-017 Implementation Plan: Codespaces Session Resource Lifecycle
 
-**Status: Proposed**
+**Status: Implementation complete** (Codespaces-focused review and tests passed; two lifecycle integration test gaps remain unchecked in `tasks.md`; full-suite failures are noted below.)
 
 ## Goal
 
@@ -85,3 +85,9 @@ No new RPC endpoint or generic lifecycle service is planned unless code inspecti
 - The deletion guard sees the current session's persisted active status during `terminateSession()`. Exclude only that row while holding the same credential lock; tests must show another active row still prevents deletion.
 - If stop is accepted asynchronously, verify that the GitHub API reports an inactive state before deletion. Use bounded polling only if the existing delete helper cannot safely handle the transition; do not add unbounded waits.
 - A route may currently mark rows terminal after provider return. Keep exactly one owner for the current row's final DB transition and define remote-delete failure behavior before implementation.
+
+## Completion Review
+
+- The RPC delete route forwards only `target` and `credentialRef`; request bodies cannot set the internal `excludeSessionId` used by session teardown.
+- Focused Codespaces provider, RPC provider, RPC route, session-create route, and session-delete route tests pass.
+- `npm test` was run. It reports failures outside this lifecycle change, including credential-loader tests and database-backed tests that cannot connect to `localhost:5432` (`ECONNREFUSED`).
