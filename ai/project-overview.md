@@ -112,7 +112,7 @@ flowchart TD
   - **Wake stopped codespaces on create**: If the adopted codespace is `STOPPED`, the provider starts it and polls (3s interval, 90s boot timeout) until `Available`.
   - **VM initialization on create**: After adoption, a cleanup script (`docker system prune -af`, `docker volume prune -f`, `docker builder prune -af`, temp-file cleanup) runs in the VM. Only if it succeeds is the session reported `RUNNING`; failures surface as `CODESPACES_START_FAILED`.
   - **Command execution**: Auto-starts stopped codespaces (90s boot timeout) before running commands, with the 30s command timeout applied after boot. Commands run via `gh codespace ssh -c <name> -- <command>` with per-spawn `GH_TOKEN` isolation.
-  - **Termination = stop + delete**: `terminateSession` stops the codespace and invokes shared named deletion for the exact `providerSessionId`. The route retains the local row as `TERMINATED`.
+  - **Termination = stop + delete**: `terminateSession` stops the codespace and invokes shared named deletion for the exact `providerSessionId`. After successful remote cleanup, the route deletes the local session row; on failure, the row remains for retry.
   - **Token uniqueness**: One non-terminal session per credential fingerprint via a unique partial index. `STOPPED` sessions are covered by the index.
   - **Keep-alive**: Enabled by default; interval = `min(configured, idleTimeoutMinutes − 10)`, defaulting to 20 minutes. Strategy `gh-cli-command`. `runOnStart: false` (never fires immediately).
 
@@ -138,8 +138,8 @@ Protected routes require one of the following authorization mechanisms:
 | **GET** | `/api/v1/sessions` | List all persisted session records. | Optional query: `?status=RUNNING`, `?provider=codespaces`. |
 | **GET** | `/api/v1/sessions/:id` | Fetch session. Refreshes state from provider. | Header credentials (for GCS refresh). |
 | **POST** | `/api/v1/sessions/:id/command` | Run remote command. Resumes idle sandbox/codespace. | Body: `{ "command": "echo 'hello'" }`. |
-| **DELETE** | `/api/v1/sessions/:id` | Terminate. Codespaces rows become `TERMINATED`; other providers hard-delete the row. | Header credentials (for GCS cleanup). |
-| **POST** | `/api/v1/sessions/terminate-all` | Terminate all active sessions. Codespaces rows become `TERMINATED`; other providers hard-delete. | Header credentials (for GCS cleanups). |
+| **DELETE** | `/api/v1/sessions/:id` | Terminate and remove the local row after successful provider cleanup. | Header credentials (for GCS cleanup). |
+| **POST** | `/api/v1/sessions/terminate-all` | Terminate all active sessions and remove each local row after successful provider cleanup. | Header credentials (for GCS cleanups). |
 | **GET** | `/api/v1/sessions/google-credentials` | List available credential files for GCS. | None. |
 | **GET** | `/api/v1/sessions/codesandbox-credentials` | List available credentials for CodeSandbox. | None. |
 | **GET** | `/api/v1/sessions/codespaces-credentials` | List available credentials for Codespaces. | None. |
@@ -207,7 +207,7 @@ WHERE provider = 'codespaces'
 ```
 
 > [!NOTE]
-> For `codespaces`, terminated sessions are **retained** in the database (`status = 'TERMINATED'`), unlike other providers whose terminal rows are hard-deleted. `STOPPED` sessions are also preserved across restarts (keep-alive recovery skips them). Schema bootstrap refuses to create the Codespaces index if duplicate non-terminal rows already exist for a fingerprint.
+> Explicitly deleted Codespaces sessions are removed from the database after successful remote cleanup. `STOPPED` sessions are preserved across restarts (keep-alive recovery skips them). Schema bootstrap refuses to create the Codespaces index if duplicate non-terminal rows already exist for a fingerprint.
 
 ---
 
@@ -271,7 +271,7 @@ Implemented in `src/services/providers/codespaces-provider.js` + `src/services/p
 4. **Commands** — `gh codespace ssh -c <name> -- <command>`, auto-starting stopped codespaces first (90s boot timeout, then 30s command timeout). Per-spawn `GH_TOKEN` env, never `process.env`.
 5. **Refresh** — reads GitHub state (30s TTL cache, `nocache` for boot polling), maps via the 17-state map, updates the row.
 6. **Keep-alive** — `gh-cli-command`, default 20 min, `min(configured, idleTimeout − 10)`, `runOnStart: false`.
-7. **Terminate** — **stops** the codespace (not deletes), fire-and-forgets a background cleanup script, then the route marks the row `TERMINATED` (retained in DB).
+7. **Terminate** — stops the codespace and deletes it remotely; after successful cleanup, the route removes the local session row.
 
 ### Dedicated RPC Endpoint (`POST /api/v1/rpc/:action`)
 Implemented in `src/routes/codespaces-rpc.js` and `CodespacesProvider.ensureCodespace()`, `listCodespaces()`, and `deleteCodespaces()`.
@@ -295,7 +295,7 @@ Always `null` for Codespaces. The web IDE URL is exposed as `metadata.webIdeUrl`
 ### Divergences from the LAB-008 spec (verify against the code, not the spec)
 - **Ensure integration**: the spec's standalone creation flow is reused internally by session creation. Existing Codespaces are adopted exactly; only missing resources are created.
 - **`machine`/`geo` validation exists** and is passed to ensure, but adoption of an existing resource remains repository-independent.
-- **Termination now deletes**: session teardown stops the Codespace and deletes the exact backing GitHub resource; the local session row remains `TERMINATED`.
+- **Termination deletes both records**: session teardown stops the Codespace and deletes the exact backing GitHub resource, then removes the local session row. Failed remote cleanup leaves the row available for retry.
 - **In-memory read cache** (`read-cache.js`, 30s TTL) was a future item in the spec and is already shipped.
 - **Session cleanup** (`initializeSession` on create; background `apt-get clean` / journal vacuum / home-dir reset on terminate) is beyond the spec.
 

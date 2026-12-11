@@ -17,8 +17,8 @@
 - [x] Invoke the existing LAB-016 named-delete implementation for the session's exact `providerSessionId` and `credentialRef`; do not use `first` or `all` selectors.
 - [x] Extend the inactive-session guard to exclude only the session row being terminated; confirm any other active local session still blocks deletion.
 - [x] Keep credential locking, token redaction, cache invalidation, and not-found idempotency through the shared deletion code.
-- [x] Ensure a remote delete failure is surfaced and the session is not marked `TERMINATED` as if cleanup succeeded; preserve a retry/reconciliation path.
-- [x] Ensure a successful or already-absent remote deletion results in one consistent local `TERMINATED` transition, with no competing duplicate reconciliation.
+- [x] Ensure a remote delete failure is surfaced and the local row remains available for retry/reconciliation.
+- [x] Ensure successful or already-absent remote deletion removes the local row after cleanup, with no competing duplicate reconciliation.
 - [x] Verify terminate-all records a per-session failure and continues processing other sessions.
 
 ## 3. Provider and route tests

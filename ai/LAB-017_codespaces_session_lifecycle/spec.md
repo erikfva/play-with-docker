@@ -20,7 +20,7 @@ The Codespaces RPC operations already provide the required GitHub resource opera
 - `POST /api/v1/rpc/ensure` checks an account and creates a Codespace only if none exists, using its registered `credentialRef`.
 - `POST /api/v1/rpc/delete` deletes an inactive Codespace using a named target and registered `credentialRef`; LAB-016 also checks for an active local session before deletion.
 - `POST /api/v1/sessions` currently adopts an existing Codespace, wakes it when stopped, initializes it, and persists a session. It fails if the account has no Codespace.
-- Codespaces session termination currently stops the remote Codespace and retains the local session row as `TERMINATED`. It does not delete the GitHub resource.
+- Codespaces session termination stops and deletes the remote Codespace. The local session row is removed after successful cleanup.
 
 This story connects those capabilities to the Codespaces session lifecycle. The ensure operation must complete before a Codespaces environment is created. On teardown, the environment must first stop using the remote VM; then the named Codespace must be deleted through the same provider deletion behavior as the `delete` RPC, including LAB-016 safety checks, token handling, cache invalidation, and local status reconciliation.
 
@@ -41,7 +41,7 @@ The lifecycle integration must avoid recursive HTTP calls from the server to its
 1. Client deletes a Codespaces session through the existing sessions termination endpoint.
 2. The orchestrator stops workload/environment processes and makes the Codespace inactive as needed.
 3. After the environment is no longer using the VM, the orchestrator invokes the shared named-delete operation for that `providerSessionId` and credential.
-4. The shared deletion logic verifies the live GitHub state and absence of another active local session, deletes the Codespace, invalidates status cache, and reconciles the terminating session row to `TERMINATED`.
+4. The shared deletion logic verifies the live GitHub state and absence of another active local session, deletes the Codespace, invalidates status cache, and the session route removes the local row.
 5. A repeated delete of an already removed remote Codespace is handled idempotently according to the GitHub client behavior. The API returns a terminal result without exposing credentials.
 
 ## Scope
@@ -79,7 +79,7 @@ The lifecycle integration must avoid recursive HTTP calls from the server to its
 - When deleting/terminating a Codespaces session, stop the environment workload and make the corresponding GitHub Codespace inactive before deletion.
 - Call the shared named-delete operation for the session's exact `providerSessionId` and credential reference. Do not use `first` or `all` selectors from session teardown.
 - Apply LAB-016's live-state and local-session safety checks. Never delete a Codespace while another active, non-terminal local session references it.
-- Upon successful remote deletion, invalidate the Codespaces status cache and transition the local row to `TERMINATED` (retaining the row, consistent with Codespaces session history behavior).
+- Upon successful remote deletion, invalidate the Codespaces status cache and remove the local session row.
 - If GitHub reports the Codespace already absent, treat it as deleted and complete local termination idempotently.
 - If the remote deletion fails, return/report the failure clearly and retain enough local state to permit safe retry or reconciliation. Do not claim successful remote cleanup when deletion is unconfirmed.
 - Do not perform the lifecycle delete for a session that has no `providerSessionId` or cannot resolve its registered credential.
@@ -106,7 +106,7 @@ The lifecycle integration must avoid recursive HTTP calls from the server to its
 4. If initialization fails after this request created a new Codespace, cleanup is attempted safely; a pre-existing Codespace is never removed as rollback.
 5. Deleting a Codespaces session stops/tears down its environment and then deletes the exact backing Codespace from GitHub through shared LAB-016 deletion logic.
 6. Lifecycle deletion refuses to remove a Codespace still referenced by another active local session.
-7. Successful or already-absent remote deletion leaves the local Codespaces session row in `TERMINATED` and invalidates cached account status.
+7. Successful or already-absent remote deletion removes the local Codespaces session row and invalidates cached account status.
 8. A failed or unconfirmed remote deletion is not reported as successful cleanup, and local state supports retry/reconciliation.
 9. Credentials remain DB-resolved and redacted, and the implementation does not call its own RPC endpoints over HTTP.
 10. GCS and CodeSandbox create/termination behavior is unchanged.

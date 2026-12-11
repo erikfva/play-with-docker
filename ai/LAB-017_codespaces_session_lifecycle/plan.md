@@ -16,7 +16,7 @@ Connect the existing Codespaces GitHub resource operations to `POST /api/v1/sess
 | `withCredentialLock()` | Serializes Codespaces work by token fingerprint/reference | Reuse existing lock for ensure/delete. Avoid introducing another lock mechanism. Review lock boundaries to avoid nested acquisition/deadlock when methods call one another. |
 | `loadCredentialByRef()` | Loads registered credentials from the `vps` table | Use for the ensure/lifecycle operations to maintain the RPC's DB-only credential semantics. Do not duplicate token parsing or use file-backed loaders in this lifecycle path. |
 | `src/routes/codespaces-rpc.js` | Thin action dispatcher for `ensure`, `list`, and `delete` | Keep it thin and preserve the public RPC contracts. Both RPC and session routes call provider methods directly. |
-| `src/routes/sessions.js` | Session create persistence, termination and retained Codespaces row transition | Keep provider-specific resource work in the provider; preserve current row semantics and make the Codespaces terminal transition conditional on successful/confirmed resource teardown. |
+| `src/routes/sessions.js` | Session create persistence and termination row cleanup | Keep provider-specific resource work in the provider; hard-delete the Codespaces row only after successful/confirmed remote teardown. |
 | `githubClient` in `src/services/providers/codespaces/client.js` | REST list/get/start/stop/delete behavior and idempotent not-found handling | Continue using this existing client via the provider helpers. |
 | `status-cache.js` | VPS status cache keyed by credential fingerprint | Reuse existing invalidation in ensure/delete helpers. |
 
@@ -40,11 +40,11 @@ Connect the existing Codespaces GitHub resource operations to `POST /api/v1/sess
 2. Keep `terminateSession()` responsible for provider teardown and make the final GitHub delete happen only after the Codespace has stopped / the environment is no longer using it.
 3. Invoke `deleteCodespaces({ target: providerSessionId, credentialRef, ... })` or a shared private named-delete helper from `terminateSession()`. Prefer a private helper if it avoids repeating request validation while keeping the RPC method as the public wrapper.
 4. Make the LAB-016 active-session query exclude the exact row currently being terminated (by session row ID). Continue to block deletion if any *other* non-terminal local session references that Codespace. Do not disable the guard generally.
-5. Handle remote not-found using the GitHub client's existing idempotent delete behavior. Invalidate the status cache and allow the route to mark the retained session row `TERMINATED`.
-6. On any other delete failure, propagate a structured error. Confirm the route does not mark the session `TERMINATED` as if cleanup succeeded; preserve/update state so deletion can be retried or reconciled.
+5. Handle remote not-found using the GitHub client's existing idempotent delete behavior. Invalidate the status cache and allow the route to remove the local session row.
+6. On any other delete failure, propagate a structured error. Confirm the route does not delete the local row as if cleanup succeeded; preserve it so deletion can be retried or reconciled.
 7. Check terminate-all semantics: one failed Codespaces delete should be recorded for that item without preventing cleanup of other sessions, following the existing per-session error aggregation pattern.
 
-**Status nuance:** LAB-016 reconciliation updates matching local `STOPPED` rows to `TERMINATED`, while session deletion routes may update the current row only after `terminateSession()` succeeds. Adjust shared reconciliation so it can include the current session ID, or have the route own that row's final transition. Avoid having the same row updated by multiple competing paths with inconsistent failure handling.
+**Status nuance:** LAB-016 reconciliation may mark matching local `STOPPED` rows `TERMINATED`; the session deletion route removes the current row only after `terminateSession()` succeeds. Avoid competing reconciliation paths that could remove a row before remote deletion is confirmed.
 
 ### Phase 3: Tests using existing test harnesses
 
@@ -52,7 +52,7 @@ Extend existing tests rather than creating parallel suites where the current fil
 
 - `tests/codespaces-rpc-provider.test.js`: ensure return/adoption handoff, named delete reuse, current-session exclusion, other-active-session blocking, and cache/reconciliation outcomes.
 - `tests/codespaces-session-create-route.test.js` and/or provider create tests: ensure happens before persistence, exact ensured name is adopted, ensure error prevents persistence, and new-resource rollback does not delete pre-existing resources.
-- `tests/codespaces-session-delete-route.test.js`: termination failure semantics and retained-row transition, plus terminate-all continues across per-session failures.
+- `tests/codespaces-session-delete-route.test.js`: termination failure semantics and row removal after success, plus terminate-all continues across per-session failures.
 - `tests/codespaces-rpc-route.test.js`: keep RPC actions and public response contracts unchanged; add only if shared helper extraction affects delegation.
 
 Mock the existing provider and GitHub client boundaries. Assert call ordering and that no duplicate CLI/REST create or delete implementation is introduced.

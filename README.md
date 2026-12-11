@@ -145,7 +145,7 @@ curl -X POST http://localhost:3000/api/v1/sessions \
 Before creating the session, the Codespaces provider ensures that the registered
 account has a backing Codespace, reusing an existing one or creating one when
 needed. Deleting the session stops it and deletes that exact Codespace from
-GitHub; the local Codespaces history row remains `TERMINATED`.
+GitHub; after successful remote cleanup, the local session row is deleted. If remote cleanup fails, the row remains so termination can be retried.
 
 The GitHub PAT must have the `codespace` scope. Create one at
 https://github.com/settings/tokens (fine-grained tokens need

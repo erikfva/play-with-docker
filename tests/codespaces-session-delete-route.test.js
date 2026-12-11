@@ -118,7 +118,7 @@ function requestApp(app, method, url, options = {}) {
 
 const baseGetProvider = (terminateSession) => (providerName) => ({ terminateSession });
 
-test('Codespaces delete calls terminateSession then UPDATE (not DELETE)', async () => {
+test('Codespaces delete calls terminateSession then removes the local row', async () => {
   const harness = await withSessionRouter({
     row: { id: 'cs-1', provider: 'codespaces' },
     getProvider: baseGetProvider(async () => undefined)
@@ -128,7 +128,7 @@ test('Codespaces delete calls terminateSession then UPDATE (not DELETE)', async 
 
   assert.equal(response.status, 200);
   assert.equal(harness.calls.dbRun.length, 1);
-  assert.match(harness.calls.dbRun[0].sql, /UPDATE sessions SET status = 'TERMINATED'/);
+  assert.match(harness.calls.dbRun[0].sql, /DELETE FROM sessions/);
   assert.deepEqual(harness.calls.dbRun[0].params, ['cs-1']);
 });
 
@@ -164,7 +164,7 @@ test('Non-codespaces delete keeps existing hard-delete behavior', async () => {
   assert.deepEqual(harness.calls.dbRun[0].params, ['gcs-1']);
 });
 
-test('terminate-all with a mix of codespaces and gcs sessions: codespaces updated, gcs deleted', async () => {
+test('terminate-all with a mix of codespaces and gcs sessions deletes both local rows', async () => {
   const terminateCalls = [];
   const harness = await withSessionRouter({
     row: null,
@@ -188,13 +188,10 @@ test('terminate-all with a mix of codespaces and gcs sessions: codespaces update
   assert.equal(response.body.summary.deleted, 2);
   assert.equal(response.body.summary.errors, 0);
 
-  const updateCalls = harness.calls.dbRun.filter((call) => /UPDATE sessions SET status = 'TERMINATED'/.test(call.sql));
   const deleteCalls = harness.calls.dbRun.filter((call) => /DELETE FROM sessions/.test(call.sql));
 
-  assert.equal(updateCalls.length, 1);
-  assert.deepEqual(updateCalls[0].params, ['cs-1']);
-  assert.equal(deleteCalls.length, 1);
-  assert.deepEqual(deleteCalls[0].params, ['gcs-1']);
+  assert.equal(deleteCalls.length, 2);
+  assert.deepEqual(deleteCalls.map((call) => call.params[0]), ['cs-1', 'gcs-1']);
 });
 
 test('terminate-all skips terminal codespaces rows', async () => {
@@ -219,7 +216,7 @@ test('terminate-all skips terminal codespaces rows', async () => {
   assert.equal(response.body.summary.terminated, 1);
   assert.equal(response.body.summary.deleted, 1);
   assert.deepEqual(terminateCalls, ['codespaces']);
-  const updateCalls = harness.calls.dbRun.filter((call) => /UPDATE sessions SET status = 'TERMINATED'/.test(call.sql));
-  assert.equal(updateCalls.length, 1);
-  assert.deepEqual(updateCalls[0].params, ['cs-running']);
+  const deleteCalls = harness.calls.dbRun.filter((call) => /DELETE FROM sessions/.test(call.sql));
+  assert.equal(deleteCalls.length, 1);
+  assert.deepEqual(deleteCalls[0].params, ['cs-running']);
 });

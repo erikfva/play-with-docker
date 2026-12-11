@@ -19,11 +19,7 @@ X-Server-Token: {{serverToken}}
 GET {{baseUrl}}/sessions/codespaces-credentials
 X-Server-Token: {{serverToken}}
 
-### 25. List Codespaces Sessions Only
-GET {{baseUrl}}/sessions?provider=codespaces
-X-Server-Token: {{serverToken}}
-
-### 26. Create a Codespaces Session
+### 25. Create a Codespaces Session
 # @name createCodespacesSession
 POST {{baseUrl}}/sessions
 Content-Type: application/json
@@ -37,13 +33,15 @@ X-Codespaces-Credentials: {{codespacesCredentials}}
 
 ###
 @codespacesSessionId = {{createCodespacesSession.response.body.$.id}}
-#@codespacesSessionId = 00000000-0000-0000-0000-000000000000
+# To target an existing session manually, comment out the dynamic assignment
+# above and use an unquoted session ID here.
+# @codespacesSessionId = 84a7c55a-6d2b-4e83-9747-a14676effcf3
 
-### 27. Get Codespaces Session Details
+### 26. Get Codespaces Session Details
 GET {{baseUrl}}/sessions/{{codespacesSessionId}}
 X-Server-Token: {{serverToken}}
 
-### 28. Execute Command in Codespaces Session
+### 27. Execute Command in Codespaces Session
 # Credential is read from the session row — x-codespaces-credentials is
 # only honoured on create.
 POST {{baseUrl}}/sessions/{{codespacesSessionId}}/command
@@ -54,7 +52,7 @@ X-Server-Token: {{serverToken}}
     "command": "pwd && echo codespaces-command-ok"
 }
 
-### 28.1. Execute Docker PS in Codespaces Session
+### 27.1. Execute Docker PS in Codespaces Session
 POST {{baseUrl}}/sessions/{{codespacesSessionId}}/command
 Content-Type: application/json
 X-Server-Token: {{serverToken}}
@@ -63,6 +61,20 @@ X-Server-Token: {{serverToken}}
     "command": "docker ps"
 }
 
-### 29. Terminate Codespaces Session
+### 28. Terminate Codespaces Session
 DELETE {{baseUrl}}/sessions/{{codespacesSessionId}}
 X-Server-Token: {{serverToken}}
+
+### 29. List Codespaces Sessions — The deleted session should no longer be present
+GET {{baseUrl}}/sessions?provider=codespaces
+X-Server-Token: {{serverToken}}
+
+### 30. List GitHub Codespaces — Verify the remote resource was deleted
+POST {{baseUrl}}/rpc/list
+Content-Type: application/json
+X-Server-Token: {{serverToken}}
+
+{
+    "provider": "codespaces",
+    "credentialRef": "{{codespacesCredentials}}"
+}

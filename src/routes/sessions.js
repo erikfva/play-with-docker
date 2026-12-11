@@ -455,7 +455,7 @@ router.delete('/:id', async (req, res) => {
     }
 
     if (row.provider === 'codespaces') {
-      await db.run("UPDATE sessions SET status = 'TERMINATED' WHERE id = ?", [row.id]);
+      await db.run('DELETE FROM sessions WHERE id = ?', [row.id]);
     } else {
       await db.run('DELETE FROM sessions WHERE id = ?', [row.id]);
     }
@@ -513,7 +513,7 @@ router.post('/terminate-all', async (req, res) => {
 
       try {
         if (row.provider === 'codespaces') {
-          await db.run("UPDATE sessions SET status = 'TERMINATED' WHERE id = ?", [row.id]);
+          await db.run('DELETE FROM sessions WHERE id = ?', [row.id]);
         } else {
           await db.run('DELETE FROM sessions WHERE id = ?', [row.id]);
         }
