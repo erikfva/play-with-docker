@@ -118,7 +118,7 @@ async function cleanupCreatedCodeSandboxSession(created) {
 }
 
 async function cleanupCreatedCodespacesSession(created) {
-  if (!created?.providerSessionId) {
+  if (!created?.providerSessionId || created.createdByEnsure !== true) {
     return;
   }
 
@@ -454,11 +454,17 @@ router.delete('/:id', async (req, res) => {
       }
     }
 
-    await db.run('DELETE FROM sessions WHERE id = ?', [row.id]);
+    if (row.provider === 'codespaces') {
+      await db.run("UPDATE sessions SET status = 'TERMINATED' WHERE id = ?", [row.id]);
+    } else {
+      await db.run('DELETE FROM sessions WHERE id = ?', [row.id]);
+    }
 
     const response = {
       message: `Session ${row.id} (${row.provider}) terminated and removed from orchestrator.`,
-      providerCleanup: row.provider === 'codesandbox' ? 'deleted' : 'attempted'
+      providerCleanup: row.provider === 'codesandbox' || row.provider === 'codespaces'
+        ? 'deleted'
+        : 'attempted'
     };
 
     if (stats) {

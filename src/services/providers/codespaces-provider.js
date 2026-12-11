@@ -500,34 +500,45 @@ class CodespacesProvider extends BaseProvider {
     this.validateMachine(options.machine);
     this.validateGeo(options.geo);
 
-    const credentialData = await loadCodespacesCredentials(options.credentialRef);
-    const { token, credentialRef: resolvedRef, credentialFingerprint } = credentialData;
+    const credentialRef = String(options.credentialRef || '').trim();
+    if (!credentialRef) {
+      throw new ProviderError('Codespaces credential reference is required', {
+        code: 'CODESPACES_NO_CREDENTIAL',
+        statusCode: 401
+      });
+    }
 
-    // Validate token before any destructive or expensive operation
+    const credentialData = await loadCredentialByRef('codespaces', credentialRef);
+    const { token, credentialRef: resolvedRef = credentialRef, credentialFingerprint } = credentialData;
+
+    let ensured;
     try {
-      await githubClient.validateToken(token);
+      ensured = await this.ensureCodespace({
+        credentialRef: resolvedRef,
+        repository: options.repository,
+        machine: options.machine,
+        geo: options.geo,
+        branch: options.branch,
+        displayName: options.displayName
+      });
     } catch (error) {
       throw this.translateError(error, 'create');
     }
 
-    // Reuse an existing codespace for this credential instead of creating a new
-    // one: adopt the first codespace returned for the account. Nothing is created.
+    const providerSessionId = ensured.providerSessionId;
+    if (!providerSessionId) {
+      throw new ProviderError('Ensure returned no Codespace name', {
+        code: 'CODESPACES_CREATION_FAILED',
+        statusCode: 502
+      });
+    }
+
     let codespace;
     try {
-      const codespaces = await githubClient.listCodespaces(token);
-      codespace = codespaces[0];
+      codespace = await githubClient.getCodespace(token, providerSessionId, { nocache: true });
     } catch (error) {
       throw this.translateError(error, 'create');
     }
-
-    if (!codespace) {
-      throw new ProviderError(
-        'No existing Codespaces VM found for this credential. Create one in the GitHub web UI first.',
-        { code: 'CODESPACES_ALREADY_ACTIVE', statusCode: 409 }
-      );
-    }
-
-    const providerSessionId = codespace.name;
 
     // If the adopted codespace is stopped, wake it up by starting it and
     // waiting for it to become Available; then send a test command to confirm
@@ -602,6 +613,16 @@ class CodespacesProvider extends BaseProvider {
         initError.code === 'CODESPACES_ACCOUNT_SUSPENDED' ||
         initError.code === 'CODESPACES_TOKEN_INVALID'
       ) {
+        if (ensured.created) {
+          try {
+            await this.terminateSession({
+              providerSessionId,
+              credentialRef: resolvedRef
+            });
+          } catch (cleanupError) {
+            console.warn(`[Codespaces] Failed to roll back newly created Codespace ${providerSessionId}: ${redactTokensFromMessage(cleanupError.message)}`);
+          }
+        }
         throw initError;
       }
       // All other errors (timeout, command failed, etc.) are treated as
@@ -629,6 +650,7 @@ class CodespacesProvider extends BaseProvider {
       ...(session.metadata || {}),
       keepAlive: keepAliveConfig
     };
+    session.createdByEnsure = Boolean(ensured.created);
 
     return session;
   }
@@ -1021,44 +1043,89 @@ class CodespacesProvider extends BaseProvider {
       || parseMetadata(sessionRow.metadata).credentialRef;
 
     if (!providerSessionId) {
-      console.warn('[Codespaces] No providerSessionId for termination');
-      return;
+      throw new ProviderError('Codespaces session is missing providerSessionId', {
+        code: 'CODESPACES_NO_CREDENTIAL',
+        statusCode: 400
+      });
     }
 
     if (!credentialRef) {
-      console.warn('[Codespaces] Session missing credentialRef during termination');
-      return;
+      throw new ProviderError('Codespaces session is missing credentialRef', {
+        code: 'CODESPACES_NO_CREDENTIAL',
+        statusCode: 401
+      });
     }
 
-    const { token } = await loadCodespacesCredentials(credentialRef);
+    const { token, credentialFingerprint } =
+      await loadCredentialByRef('codespaces', credentialRef);
 
-    // Stop the VM so it ends STOPPED immediately (which also kills ttyd/cloudflared).
-    // If the account is suspended or the codespace is already gone (403/404),
-    // treat it as already stopped — log a warning and continue so the route
-    // can still mark the local row TERMINATED.
-    try {
-      await githubClient.stopCodespace(token, providerSessionId);
-      console.log(`[Codespaces] Stopped codespace ${providerSessionId}`);
-    } catch (stopError) {
-      const code = stopError?.code;
-      const status = stopError?.statusCode;
-      if (
-        code === 'CODESPACES_ACCOUNT_SUSPENDED' ||
-        code === 'CODESPACES_NOT_FOUND' ||
-        status === 403 ||
-        status === 404
-      ) {
-        console.warn(`[Codespaces] Cannot stop ${providerSessionId} (${stopError.message}) — treating as already stopped`);
-        return; // let the route mark it TERMINATED locally
+    return await withCredentialLock(
+      `codespaces:${credentialFingerprint || credentialRef}`,
+      async (queryClient) => {
+        try {
+          await githubClient.stopCodespace(token, providerSessionId);
+        } catch (stopError) {
+          const code = stopError?.code;
+          const status = stopError?.statusCode;
+          if (code !== 'CODESPACES_NOT_FOUND' && status !== 404) {
+            throw this.translateError(
+              new Error(redactTokensFromMessage(stopError.message)),
+              'delete'
+            );
+          }
+        }
+
+        // GitHub stops Codespaces asynchronously. Give the stop operation the
+        // same bounded window used for Codespaces boot, and never proceed to
+        // deletion unless GitHub confirms that the VM is inactive.
+        const stopDeadline = Date.now() + BOOT_TIMEOUT_MS;
+        let confirmedStopped = false;
+        while (Date.now() < stopDeadline) {
+          try {
+            const live = await githubClient.getCodespace(
+              token,
+              providerSessionId,
+              { nocache: true }
+            );
+            if (mapState(live.state) === 'STOPPED' || live.state === 'Deleted') {
+              confirmedStopped = true;
+              break;
+            }
+          } catch (pollError) {
+            if (pollError?.code === 'CODESPACES_NOT_FOUND' ||
+                pollError?.statusCode === 404 ||
+                isNotFoundError(pollError)) {
+              confirmedStopped = true;
+              break;
+            }
+            throw this.translateError(
+              new Error(redactTokensFromMessage(pollError.message)),
+              'delete'
+            );
+          }
+          await sleep(POLL_INTERVAL_MS);
+        }
+
+        if (!confirmedStopped) {
+          throw new ProviderError(
+            'Codespace did not stop within the shutdown timeout; retry termination shortly',
+            {
+              code: 'CODESPACES_STOP_TIMEOUT',
+              statusCode: 504
+            }
+          );
+        }
+
+        await this._deleteNamedCodespaceWithLoadedCredential({
+          token,
+          credentialRef,
+          credentialFingerprint,
+          target: providerSessionId,
+          excludedSessionId: getRowValue(sessionRow, 'id'),
+          queryClient
+        });
       }
-      throw stopError;
-    }
-
-    // Cleanup was previously attempted here via a fire-and-forget SSH command,
-    // but the VM is already stopping at this point so the SSH attempt almost
-    // always timed out (burning the full 15s timeout) before the stop completed.
-    // The stop itself kills all running processes, so no explicit cleanup is
-    // needed — GitHub will garbage-collect the VM on its own schedule.
+    );
   }
 
   /**
@@ -1098,7 +1165,7 @@ class CodespacesProvider extends BaseProvider {
     }
   }
 
-  async checkCodespaceInactive(space, credentialFingerprint, queryClient) {
+  async checkCodespaceInactive(space, credentialFingerprint, queryClient, excludedSessionId) {
     const status = mapState(space.state);
     if (status !== 'STOPPED') {
       return {
@@ -1116,6 +1183,7 @@ class CodespacesProvider extends BaseProvider {
        WHERE provider = 'codespaces'
          AND providerSessionId = $1
          AND UPPER(COALESCE(status, '')) NOT IN ('STOPPED', 'TERMINATED', 'DELETED', 'FAILED')
+         AND ($4::text IS NULL OR id <> $4::text)
          AND ($2::text IS NULL OR credentialFingerprint = $3::text)
        LIMIT 1`
       : `SELECT id, status
@@ -1123,13 +1191,23 @@ class CodespacesProvider extends BaseProvider {
        WHERE provider = 'codespaces'
          AND providerSessionId = ?
          AND UPPER(COALESCE(status, '')) NOT IN ('STOPPED', 'TERMINATED', 'DELETED', 'FAILED')
+         AND (?::text IS NULL OR id <> ?::text)
          AND (?::text IS NULL OR credentialFingerprint = ?::text)
        LIMIT 1`;
-    const params = [
-      space.name,
-      credentialFingerprint || null,
-      credentialFingerprint || null
-    ];
+    const params = queryClient
+      ? [
+          space.name,
+          credentialFingerprint || null,
+          credentialFingerprint || null,
+          excludedSessionId || null
+        ]
+      : [
+          space.name,
+          excludedSessionId || null,
+          excludedSessionId || null,
+          credentialFingerprint || null,
+          credentialFingerprint || null
+        ];
     const activeSession = queryClient
       ? (await queryClient.query(query, params)).rows[0] || null
       : await db.get(query, params);
@@ -1195,6 +1273,72 @@ class CodespacesProvider extends BaseProvider {
     };
   }
 
+  async _deleteNamedCodespaceWithLoadedCredential({
+    token,
+    credentialRef,
+    credentialFingerprint,
+    target,
+    excludedSessionId,
+    queryClient
+  }) {
+    let space;
+    try {
+      space = await githubClient.getCodespace(token, target, { nocache: true });
+    } catch (error) {
+      if (error?.code === 'CODESPACES_NOT_FOUND' || error?.statusCode === 404 ||
+          isNotFoundError(error)) {
+        if (credentialFingerprint) {
+          invalidateCache(cacheKey('codespaces', credentialFingerprint));
+        }
+        return {
+          credentialRef,
+          target,
+          deleted: true,
+          alreadyAbsent: true,
+          warnings: [],
+          codespace: null
+        };
+      }
+      throw error;
+    }
+
+    const inactivity = await this.checkCodespaceInactive(
+      space,
+      credentialFingerprint,
+      queryClient,
+      excludedSessionId
+    );
+    if (!inactivity.inactive) {
+      throw new ProviderError('Codespace is not inactive and cannot be deleted', {
+        code: 'CODESPACES_NOT_INACTIVE',
+        statusCode: 409,
+        details: {
+          target,
+          state: space.state || null,
+          status: inactivity.status,
+          reason: inactivity.reason
+        }
+      });
+    }
+
+    const { codespace, syncError } =
+      await this.deleteAndReconcileCodespace(
+        token,
+        space,
+        credentialFingerprint,
+        true,
+        queryClient
+      );
+    return {
+      credentialRef,
+      target,
+      deleted: true,
+      alreadyAbsent: false,
+      warnings: syncError ? [syncError] : [],
+      codespace
+    };
+  }
+
   async deleteCodespaces(options = {}) {
     const parsed = parseDeleteTarget(options.target);
     if (parsed.mode === 'all') {
@@ -1218,40 +1362,13 @@ class CodespacesProvider extends BaseProvider {
         `codespaces:${credentialFingerprint || credentialRef}`,
         async (queryClient) => {
           if (parsed.mode === 'named') {
-            const space = await githubClient.getCodespace(token, parsed.target, { nocache: true });
-            const inactivity = await this.checkCodespaceInactive(
-              space,
-              credentialFingerprint,
-              queryClient
-            );
-            if (!inactivity.inactive) {
-              throw new ProviderError('Codespace is not inactive and cannot be deleted', {
-                code: 'CODESPACES_NOT_INACTIVE',
-                statusCode: 409,
-                details: {
-                  target: parsed.target,
-                  state: space.state || null,
-                  status: inactivity.status,
-                  reason: inactivity.reason
-                }
-              });
-            }
-
-            const { codespace, syncError } =
-              await this.deleteAndReconcileCodespace(
-                token,
-                space,
-                credentialFingerprint,
-                true,
-                queryClient
-              );
-            return {
+            return await this._deleteNamedCodespaceWithLoadedCredential({
+              token,
               credentialRef,
+              credentialFingerprint,
               target: parsed.target,
-              deleted: true,
-              warnings: syncError ? [syncError] : [],
-              codespace
-            };
+              queryClient
+            });
           }
 
           const spaces = await githubClient.listCodespaces(token);

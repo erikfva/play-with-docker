@@ -108,11 +108,11 @@ flowchart TD
   - **Docker Socket Proxy**: Automatically bootstraps `socat` inside CodeSandbox MicroVMs. It maps the UNIX socket `/var/run/docker.sock` to TCP port `2375` bound on the internal network. All subsequent commands executed on this session are pre-configured with the environment variable `DOCKER_HOST=tcp://<host-ip>:2375`, enabling seamless out-of-the-box Docker control.
   - **VM Tiers**: Maps request strings (`Nano`, `Micro`, `Small`, `Medium`, `Large`, `XLarge`, `Pico`) directly to SDK enum tiers.
 - **GitHub Codespaces**:
-  - **Adopt, don't create**: `createSession` never provisions a new codespace. It validates the token, lists the account's existing codespaces, and **adopts the first one** for the session. If the account has no codespaces, the request fails with `CODESPACES_ALREADY_ACTIVE` (409) and instructs the user to create one in the GitHub web UI first.
+  - **Ensure then adopt**: `createSession` invokes the shared ensure operation for the registered credential. It reuses an existing codespace or creates and confirms a new one, then adopts that exact resource.
   - **Wake stopped codespaces on create**: If the adopted codespace is `STOPPED`, the provider starts it and polls (3s interval, 90s boot timeout) until `Available`.
   - **VM initialization on create**: After adoption, a cleanup script (`docker system prune -af`, `docker volume prune -f`, `docker builder prune -af`, temp-file cleanup) runs in the VM. Only if it succeeds is the session reported `RUNNING`; failures surface as `CODESPACES_START_FAILED`.
   - **Command execution**: Auto-starts stopped codespaces (90s boot timeout) before running commands, with the 30s command timeout applied after boot. Commands run via `gh codespace ssh -c <name> -- <command>` with per-spawn `GH_TOKEN` isolation.
-  - **Termination = stop + cleanup**: `terminateSession` stops the codespace via API (not deletes) and fire-and-forgets a heavy cleanup script (`apt-get clean`, journal vacuum, home-dir reset) in the background. The route then marks the row `TERMINATED` (kept, not hard-deleted).
+  - **Termination = stop + delete**: `terminateSession` stops the codespace and invokes shared named deletion for the exact `providerSessionId`. The route retains the local row as `TERMINATED`.
   - **Token uniqueness**: One non-terminal session per credential fingerprint via a unique partial index. `STOPPED` sessions are covered by the index.
   - **Keep-alive**: Enabled by default; interval = `min(configured, idleTimeoutMinutes − 10)`, defaulting to 20 minutes. Strategy `gh-cli-command`. `runOnStart: false` (never fires immediately).
 
@@ -251,7 +251,7 @@ CODESPACES_DEFAULT_RETENTION_PERIOD_MINUTES=43200
 ```
 
 > [!NOTE]
-> Although the LAB-008 spec defined a "create" flow (template repository, machine/geo enums, `CODESPACES_DEFAULT_REPOSITORY_ID`), the **implemented** flow is adopt-don't-create: the provider ignores creation parameters and adopts the account's first existing codespace. `machine`/`geo` validation still exists, but no new codespace is ever provisioned.
+> LAB-017 updates the implemented lifecycle: session creation first ensures a backing Codespace (reusing an existing one or creating one through the registered credential), then adopts that exact Codespace. Session termination stops the workload and deletes the exact backing GitHub Codespace.
 
 ---
 
@@ -265,7 +265,7 @@ Implemented in `src/services/providers/codespaces-provider.js` + `src/services/p
 - Fingerprint = `sha256:${sha256(token)}`, used for one-session-per-token enforcement.
 
 ### Session Lifecycle (as implemented)
-1. **Create** — validates token, **adopts the first existing codespace** on the account. Never provisions a new codespace. If none exist → `CODESPACES_ALREADY_ACTIVE` (409).
+1. **Create** — validates the registered credential and invokes the shared ensure operation. It reuses an existing Codespace or creates and confirms a new one, then adopts that exact resource.
 2. **Wake** — a `STOPPED` adopted codespace is started and polled (3s, up to 90s) until `Available`.
 3. **Initialize** — runs a docker/system cleanup in the VM; only on success is the session persisted and reported `RUNNING`.
 4. **Commands** — `gh codespace ssh -c <name> -- <command>`, auto-starting stopped codespaces first (90s boot timeout, then 30s command timeout). Per-spawn `GH_TOKEN` env, never `process.env`.
@@ -293,9 +293,9 @@ Implemented in `src/routes/codespaces-rpc.js` and `CodespacesProvider.ensureCode
 Always `null` for Codespaces. The web IDE URL is exposed as `metadata.webIdeUrl` only. Consumers treating `webHost` as a shell target should fall back to `sshCommand`.
 
 ### Divergences from the LAB-008 spec (verify against the code, not the spec)
-- **Adopt-don't-create**: the spec's `POST /user/codespaces` creation flow (template repo, `createCodespace`) is **not used**; `createSession` lists existing codespaces and adopts the first.
-- **`machine`/`geo` validation exists** but has no effect since nothing is created.
-- **Termination stops instead of deletes**: spec described GitHub DELETE + `TERMINATED` row; the implementation calls `POST /user/codespaces/{name}/stop` and only sets `TERMINATED` locally (GitHub's codespace itself may remain until its retention period).
+- **Ensure integration**: the spec's standalone creation flow is reused internally by session creation. Existing Codespaces are adopted exactly; only missing resources are created.
+- **`machine`/`geo` validation exists** and is passed to ensure, but adoption of an existing resource remains repository-independent.
+- **Termination now deletes**: session teardown stops the Codespace and deletes the exact backing GitHub resource; the local session row remains `TERMINATED`.
 - **In-memory read cache** (`read-cache.js`, 30s TTL) was a future item in the spec and is already shipped.
 - **Session cleanup** (`initializeSession` on create; background `apt-get clean` / journal vacuum / home-dir reset on terminate) is beyond the spec.
 
@@ -331,7 +331,6 @@ The orchestrator utilizes custom strategies based on provider capabilities:
 - **Database Credentials Persistence**: The database retains private SSH keys and credential references. Access to the PostgreSQL instance must be heavily restricted and monitored.
 - **One Active Session Limitation**: The active token constraint indexes strictly enforce one active session per token (CodeSandbox and Codespaces). Attempting parallel provisioning requests under the same token will trigger validation/constraint errors (though the orchestrator attempts to safely recover by resuming the existing session).
 - **Graceful Termination Contingency**: If an API shutdown fails during CodeSandbox deletion, the microVM might remain active until it hibernates. Clients should monitor returned termination statuses.
-- **Codespaces stop-not-delete semantics**: `terminateSession` stops the codespace but does not delete it on GitHub — the remote codespace persists until its retention period and may still bill. This diverges from the LAB-008 "delete" intent and is a cost/cleanup consideration.
-- **Codespaces adopt-don't-create**: Sessions are bound to a pre-existing codespace chosen by GitHub's ordering. The orchestrator never provisions a new codespace, so "create" depends on the user having at least one codespace on the account.
+- **Codespaces resource cleanup**: session deletion deletes only the exact backing Codespace after the inactive/live-session safety checks pass. Failures leave the local row available for retry.
 - **Credentials cache without TTL**: The Codespaces (and CodeSandbox) credential loaders cache resolved credentials for the process lifetime, so a rotated PAT stays cached until restart (noted as a TODO in `codespaces/credentials-loader.js`).
 - **SQLite Residuals**: While `sqlite3` remains in `package.json`, the orchestrator relies entirely on PostgreSQL. The database connection logic throws fatal initialization exceptions if PG pools fail to start.

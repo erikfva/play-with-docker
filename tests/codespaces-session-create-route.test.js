@@ -148,7 +148,8 @@ test('Codespaces create cleans up orphaned remote session and reuses existing ro
     createdSession: {
       providerSessionId: 'octocat-code-new',
       credentialRef: 'codespaces/token.json',
-      credentialFingerprint: 'sha256:test'
+      credentialFingerprint: 'sha256:test',
+      createdByEnsure: true
     },
     refreshedSession: {
       status: 'RUNNING',

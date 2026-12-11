@@ -83,7 +83,7 @@ const ACTIONS = new Map([
 
       const credentialRef = getCodespacesCredentialRef(req);
       const payload = {
-        ...(req.body || {}),
+        target: req.body?.target,
         credentialRef
       };
       const result = await provider.deleteCodespaces(payload);

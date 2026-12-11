@@ -9,7 +9,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 @codespacesTitle = lab-codespaces-smoke-test
-@codespacesCredentials = vm-manager123
+@codespacesCredentials = etecnologysys1alwaysdata
 
 ### 23. List Supported Providers — Should Include codespaces
 GET {{baseUrl}}/sessions/providers/supported

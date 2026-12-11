@@ -755,6 +755,27 @@ test('deleteCodespaces blocks a stopped Codespace used by a locally active sessi
   );
 });
 
+test('deleteCodespaces cannot exclude an active session via caller options', async () => {
+  const { provider, calls } = loadProviderWithMocks({
+    getCodespaceResult: { name: 'locally-active-vm', state: 'Shutdown' },
+    dbGetResult: { id: 'session-1', status: 'RUNNING' }
+  });
+
+  await assert.rejects(
+    () => provider.deleteCodespaces({
+      credentialRef: 'ref1',
+      target: 'locally-active-vm',
+      excludeSessionId: 'session-1'
+    }),
+    (err) => {
+      assert.strictEqual(err.code, 'CODESPACES_NOT_INACTIVE');
+      assert.strictEqual(err.details.reason, 'SESSION_ACTIVE');
+      return true;
+    }
+  );
+  assert.strictEqual(calls.deleteCodespace.length, 0);
+});
+
 test('deleteCodespaces reports a redacted warning when session reconciliation fails', async () => {
   const secret = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
   const originalWarn = console.warn;
@@ -781,7 +802,7 @@ test('deleteCodespaces reports a redacted warning when session reconciliation fa
   }
 });
 
-test('deleteCodespaces propagates named Codespace not found errors', async () => {
+test('deleteCodespaces treats named Codespace not found as already deleted', async () => {
   const { ProviderError } = require('../src/services/errors/provider-errors');
   const { provider, calls } = loadProviderWithMocks({
     getCodespaceError: new ProviderError('Codespace not found', {
@@ -790,14 +811,12 @@ test('deleteCodespaces propagates named Codespace not found errors', async () =>
     })
   });
 
-  await assert.rejects(
-    () => provider.deleteCodespaces({ credentialRef: 'ref1', target: 'missing-vm' }),
-    (error) => {
-      assert.strictEqual(error.code, 'CODESPACES_NOT_FOUND');
-      assert.strictEqual(error.statusCode, 404);
-      return true;
-    }
-  );
+  const result = await provider.deleteCodespaces({
+    credentialRef: 'ref1',
+    target: 'missing-vm'
+  });
+  assert.equal(result.deleted, true);
+  assert.equal(result.alreadyAbsent, true);
   assert.strictEqual(calls.deleteCodespace.length, 0);
 });
 

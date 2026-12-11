@@ -331,11 +331,17 @@ test('POST /api/v1/rpc/delete validates provider and forwards credentials and ta
 
   const headerRes = await requestApp(app, 'POST', '/api/v1/rpc/delete', {
     headers: { 'x-codespaces-credentials': ' ref-header ' },
-    body: { provider: 'codespaces', credentialRef: 'ref-body', target: 'test-vm' }
+    body: {
+      provider: 'codespaces',
+      credentialRef: 'ref-body',
+      target: 'test-vm',
+      excludeSessionId: 'active-session-id'
+    }
   });
   assert.strictEqual(headerRes.status, 200);
   assert.strictEqual(receivedOptions.credentialRef, 'ref-header');
   assert.strictEqual(receivedOptions.target, 'test-vm');
+  assert.strictEqual(Object.hasOwn(receivedOptions, 'excludeSessionId'), false);
   assert.strictEqual(headerRes.body.action, 'delete');
 
   const allRes = await requestApp(app, 'POST', '/api/v1/rpc/delete', {
